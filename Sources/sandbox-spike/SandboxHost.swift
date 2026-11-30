@@ -1,5 +1,6 @@
 import Containerization
 import ContainerizationOCI
+import CryptoKit
 import Foundation
 import Synchronization
 
@@ -82,33 +83,14 @@ struct SandboxHost {
         }
         let cloned = clock.now
 
-        // ContainerManager writes the boot log to store/containers/<id>/.
-        let id = "pico-\(account.name)"
-        try FileManager.default.createDirectory(
-            at: store.appending(path: "containers").appending(path: id),
-            withIntermediateDirectories: true
-        )
-        let container = try await manager.create(
-            id,
-            image: image,
-            rootfs: .block(format: "ext4", source: disk.path, destination: "/", options: []),
-            networking: false,
-            vm: VMResources(cpus: cpus, memoryInBytes: memoryMiB.mib() + VMResources.guestMemoryOverhead)
-        ) { config in
-            config.cpus = cpus
-            config.memoryInBytes = memoryMiB.mib()
-            config.hostname = id
-            // The sandbox idles; commands run through exec.
-            config.process.arguments = ["sleep", "infinity"]
-            config.process.workingDirectory = "/root"
-        }
+        let container = try await makeContainer(account: account, disk: disk, manager: &manager, image: image)
 
         do {
             try await container.create()
             try await container.start()
             let booted = clock.now
 
-            let result = try await Self.exec(command, in: container, timeoutSeconds: timeoutSeconds)
+            let result = try await Self.exec(["/bin/sh", "-c", command], in: container, timeoutSeconds: timeoutSeconds)
             let ran = clock.now
 
             try await container.stop()
@@ -131,12 +113,48 @@ struct SandboxHost {
         }
     }
 
+    /// A container for the account's disk, created but not started.
+    func makeContainer(
+        account: Account, disk: URL, manager: inout ContainerManager, image: Containerization.Image
+    ) async throws -> LinuxContainer {
+        // ContainerManager writes the boot log to store/containers/<id>/.
+        let id = "pico-\(account.name)"
+        try FileManager.default.createDirectory(
+            at: store.appending(path: "containers").appending(path: id),
+            withIntermediateDirectories: true
+        )
+        return try await manager.create(
+            id,
+            image: image,
+            rootfs: .block(format: "ext4", source: disk.path, destination: "/", options: []),
+            networking: false,
+            vm: VMResources(cpus: cpus, memoryInBytes: memoryMiB.mib() + VMResources.guestMemoryOverhead)
+        ) { config in
+            config.cpus = cpus
+            config.memoryInBytes = memoryMiB.mib()
+            config.hostname = id
+            // The sandbox idles; commands run through exec.
+            config.process.arguments = ["sleep", "infinity"]
+            config.process.workingDirectory = "/root"
+        }
+    }
+
+    /// Runs a shell command with `/bin/sh -c`.
     static func exec(_ command: String, in container: LinuxContainer, timeoutSeconds: Int64) async throws -> ExecResult {
+        try await exec(["/bin/sh", "-c", command], in: container, timeoutSeconds: timeoutSeconds)
+    }
+
+    /// Runs `arguments` in the sandbox as root. The host kills the process if
+    /// it hasn't exited after `timeoutSeconds`.
+    static func exec(
+        _ arguments: [String], workingDirectory: String = "/root",
+        in container: LinuxContainer, timeoutSeconds: Int64
+    ) async throws -> ExecResult {
         let stdout = OutputBuffer()
         let stderr = OutputBuffer()
         let process = try await container.exec("exec-\(UUID().uuidString.prefix(8).lowercased())") { config in
-            config.arguments = ["/bin/sh", "-c", command]
-            config.workingDirectory = "/root"
+            config.arguments = arguments
+            config.workingDirectory = workingDirectory
             config.environmentVariables = ["PATH=\(LinuxProcessConfiguration.defaultPath)", "HOME=/root"]
             config.stdout = stdout
             config.stderr = stderr
@@ -173,6 +191,14 @@ struct Account {
         }
         self.name = name
     }
+
+    /// The sandbox for a Pico user ID, which can be any string. Hashed so the
+    /// ID never appears in paths or logs.
+    static func forPicoUser(_ userID: String) -> Account {
+        let digest = SHA256.hash(data: Data(userID.utf8))
+        let hex = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        return try! Account("u-\(hex)")
+    }
 }
 
 struct ExecResult {
@@ -194,17 +220,26 @@ struct RunReport {
     var stopSeconds: Double
 }
 
+/// Collects a process's output, keeping the first `limit` bytes.
 final class OutputBuffer: Writer, Sendable {
-    private let data = Mutex(Data())
+    static let limit = 1 << 20
+    private let state = Mutex((data: Data(), dropped: 0))
 
     func write(_ data: Data) throws {
-        self.data.withLock { $0.append(data) }
+        state.withLock { state in
+            let room = max(0, Self.limit - state.data.count)
+            state.data.append(data.prefix(room))
+            state.dropped += max(0, data.count - room)
+        }
     }
 
     func close() throws {}
 
     var text: String {
-        data.withLock { String(decoding: $0, as: UTF8.self) }
+        state.withLock { state in
+            let text = String(decoding: state.data, as: UTF8.self)
+            return state.dropped == 0 ? text : text + "\n[\(state.dropped) more bytes not kept]"
+        }
     }
 }
 

@@ -1,0 +1,96 @@
+"""Smoke test for `sandbox-spike serve` over raw MCP HTTP.
+
+Reads the port and token from discovery.json, then checks:
+- a wrong token is refused;
+- a tool call without an account in _meta is rejected;
+- two accounts each get their own sandbox: alice's file isn't visible to bob;
+- the run tool reports exit codes and time limits.
+
+Usage: python3 -I scripts/mcp-smoke.py [path/to/discovery.json]
+"""
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+default = os.path.expanduser("~/Library/Application Support/PicoSandbox/discovery.json")
+discovery = json.load(open(sys.argv[1] if len(sys.argv) > 1 else default))
+url = f"http://127.0.0.1:{discovery['port']}/mcp"
+failures = 0
+
+
+def post(message, session=None, token=discovery["token"]):
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+        "Authorization": f"Bearer {token}",
+        "MCP-Protocol-Version": "2025-11-25",
+    }
+    if session:
+        headers["Mcp-Session-Id"] = session
+    request = urllib.request.Request(url, data=json.dumps(message).encode(), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            body = response.read().decode()
+            session_id = response.headers.get("Mcp-Session-Id")
+            status = response.status
+    except urllib.error.HTTPError as error:
+        return error.code, None, error.read().decode()
+    # Streamed responses arrive as SSE: take the last data: line.
+    if body.startswith("event:") or body.startswith("data:") or "\ndata:" in body:
+        data = [line[5:].strip() for line in body.splitlines() if line.startswith("data:") and line[5:].strip()]
+        body = data[-1] if data else ""
+    return status, session_id, json.loads(body) if body else None
+
+
+def check(label, ok, detail=""):
+    global failures
+    print(("ok    " if ok else "FAIL  ") + label + (f": {detail}" if detail and not ok else ""))
+    failures += 0 if ok else 1
+
+
+status, _, _ = post({"jsonrpc": "2.0", "id": 0, "method": "ping"}, token="wrong")
+check("wrong token refused with 401", status == 401, status)
+
+status, session, body = post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+    "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "smoke", "version": "1"}}})
+check("initialize starts a session", status == 200 and session, (status, body))
+post({"jsonrpc": "2.0", "method": "notifications/initialized"}, session)
+
+_, _, body = post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, session)
+names = [tool["name"] for tool in body["result"]["tools"]]
+check("tools/list has the seven tools", names == ["run", "write_file", "read_file", "list_checkpoints",
+                                                   "create_checkpoint", "restore_checkpoint", "reset_sandbox"], names)
+
+next_id = 10
+
+
+def call(tool, arguments, user):
+    global next_id
+    next_id += 1
+    params = {"name": tool, "arguments": arguments}
+    if user is not None:
+        params["_meta"] = {"pico.ai/user": user}
+    _, _, body = post({"jsonrpc": "2.0", "id": next_id, "method": "tools/call", "params": params}, session)
+    return body
+
+
+body = call("run", {"command": "echo hi"}, None)
+check("a call without an account is rejected", "error" in body and "pico.ai/user" in body["error"]["message"], body)
+
+body = call("write_file", {"path": "/root/secret.txt", "content": "alice-only\n"}, "smoke-alice")
+check("alice writes a file", body.get("result", {}).get("isError") is False, body)
+text = call("read_file", {"path": "/root/secret.txt"}, "smoke-alice")["result"]["content"][0]["text"]
+check("alice reads it back", text == "alice-only\n", text)
+text = call("run", {"command": "cat /root/secret.txt"}, "smoke-bob")["result"]["content"][0]["text"]
+check("bob can't see alice's file", "No such file" in text and "[exit 1]" in text, text)
+text = call("run", {"command": "echo out; echo err >&2; exit 3"}, "smoke-bob")["result"]["content"][0]["text"]
+check("run reports stdout, stderr and the exit code", text == "out\n[stderr]\nerr\n[exit 3]", repr(text))
+text = call("run", {"command": "sleep 30 & sleep 30; echo never", "timeout_seconds": 2}, "smoke-bob")["result"]["content"][0]["text"]
+check("run stops at its time limit", "[timed out after 2 s]" in text and "never" not in text, repr(text))
+text = call("run", {"command": "ps -eo args | grep -c '^sleep 30' || true"}, "smoke-bob")["result"]["content"][0]["text"]
+check("the time limit also killed the background child", text.startswith("0"), repr(text))
+
+print(f"failures: {failures}")
+sys.exit(failures)

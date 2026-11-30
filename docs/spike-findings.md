@@ -101,16 +101,44 @@ Started 2026-11-30. These are results from the command-line spike (`sandbox-spik
 6. **Disk files likely don't shrink.**
    - After one benchmark run, which wrote and deleted 512 MB in the guest, the account disk had 751 MB allocated, against 138 MB for the base.
    - The disk budget needs TRIM or compaction. Not yet verified.
-7. **A timed-out command's child processes may outlive it.** The time limit kills the `sh` that runs the command. In a long-lived sandbox the kill needs to reach the whole process group. Check this when the sandbox stays up between commands.
+7. **A timed-out command's child processes could outlive it.** The command-line spike's time limit kills only the `sh` that runs the command.
+   - **Fixed in the MCP server:** `run` uses the guest's `timeout`, which kills the whole process group.
+   - The smoke test checks that a background child is gone.
+
+## The MCP server (`sandbox-spike serve`)
+
+**Built:**
+- **The server:**
+  - MCP over streamable HTTP on 127.0.0.1:7438, with the same request checks as PicoXcodeBridge: no Origin header, a loopback Host, and a bearer token compared in constant time.
+  - One MCP session per client, through the SDK's `StatefulHTTPServerTransport`. A stateless server would refuse a second `initialize`, so a reconnect would fail.
+  - The token lives in `server-token` (mode 0600). The port and token go to `discovery.json`, because a command-line tool can't write to an app group's defaults.
+- **Accounts:**
+  - The account comes from `_meta["pico.ai/user"]` on every `tools/call`. A call without it is rejected.
+  - The ID is hashed into the sandbox name (`u-<16 hex>`), so it never appears in paths or logs.
+- **Running sandboxes:**
+  - One VM per account, booted on first use and shut down after `--idle-seconds` (default 60).
+  - At most `--max-running` VMs (default 2). Starting another shuts down the least recently used idle one.
+  - Calls for one account run one at a time; different accounts run in parallel.
+  - The server holds the account's lock while its VM runs, so the command-line tool can't restore the disk underneath it.
+- **`run`:** wraps the command in the guest's `timeout -k 5 N`, which kills the command's whole process group. This settles finding 7: a time limit no longer leaves children behind.
+- **The seven tools from the plan,** with output capped at 64,000 characters per stream and files at 4 MB.
+
+**Checked:**
+- **`scripts/mcp-smoke.py`, 10 of 10:**
+  - a wrong token gets 401, and a call without an account is rejected;
+  - the tool list is right;
+  - Alice writes and reads a file, and Bob can't see it;
+  - `run` reports stdout, stderr and the exit code;
+  - the time limit stops a command and its background child.
+- **Through PicoCore's real tool path:** PicoCore branch `claude/pico-sandbox`, `PicoSandboxTests.twoAccountsGetSeparateSandboxes`, passed against this server. It covered discovery, the token, `_meta` from `ToolExecutionContext.userID`, the preset's approval flags, and two accounts with separate disks.
+- **Timing:** an account's first call boots its VM in about 0.3 s. Later calls take 0.008–0.03 s.
 
 ## Not done yet
 
 - A Developer ID-signed app, and a run on macOS 26 (only 27.2.1 is tested).
-- **Two accounts through Pico:**
-  - the app's MCP server, with the Pico-only token and `_meta` routing;
-  - a call without an account is rejected;
-  - concurrent calls and a reconnect;
-  - a real approve and decline flow.
+- **Through Pico Server:** a real approve and decline flow, concurrent calls from two signed-in accounts, and a reconnect. This needs the server's discovery in Pico Server's app group:
+  - That needs a signed app with the app-group entitlement. A command-line tool can't write there.
+  - Note that Pico Server uses `group.com.starlingprotocol.picomlx`, while PicoXcodeBridge publishes to `group.com.starlingprotocol.pico`.
 - The benchmark with a Pico model loaded and generating, and the build benchmark, which needs the `node:22-bookworm` image (381 MB, not downloaded yet).
 - The `container run` baseline, which needs Apple's `container` CLI installed.
 - Licences for the kernel and `vminitd`.

@@ -1,0 +1,159 @@
+import Foundation
+import HTTPTypes
+import Hummingbird
+import MCP
+import NIOCore
+
+/// MCP over streamable HTTP on 127.0.0.1, at `/mcp`, with one MCP session per
+/// client. The request checks are the ones PicoXcodeBridge uses: no Origin
+/// header, a loopback Host, and the bearer token, compared in constant time.
+final class SandboxServer: Sendable {
+    let port: Int
+    let token: String
+    let sessions: SessionStore
+
+    init(port: Int, token: String, pool: SandboxPool) {
+        self.port = port
+        self.token = token
+        self.sessions = SessionStore { await SandboxTools.makeServer(pool: pool) }
+    }
+
+    func run() async throws {
+        let app = Application(
+            responder: CallbackResponder { [self] (request: Request, _: BasicRequestContext) in
+                await respond(to: request)
+            },
+            configuration: ApplicationConfiguration(address: .hostname("127.0.0.1", port: port))
+        )
+        try await app.runService()
+    }
+
+    func respond(to request: Request) async -> Response {
+        if request.headers[.origin] != nil {
+            return Self.error(.forbidden, "Requests with an Origin header are refused.")
+        }
+        guard let host = request.head.authority, Self.isLoopback(host, port: port) else {
+            return Self.error(.misdirectedRequest, "Use http://127.0.0.1:\(port)/mcp.")
+        }
+        guard let authorization = request.headers[.authorization], Self.isAuthorized(authorization, token: token) else {
+            var response = Self.error(.unauthorized, "Missing or wrong bearer token.")
+            response.headers[.wwwAuthenticate] = "Bearer"
+            return response
+        }
+        guard request.uri.path == "/mcp" else {
+            return Self.error(.notFound, "The MCP endpoint is /mcp.")
+        }
+
+        var request = request
+        let body: ByteBuffer
+        do {
+            body = try await request.collectBody(upTo: 8 << 20)
+        } catch {
+            return Self.error(.contentTooLarge, "The request body is too large.")
+        }
+        let mcpRequest = MCP.HTTPRequest(
+            method: request.method.rawValue,
+            headerFields: request.headers.map { ($0.name.rawName, $0.value) },
+            body: body.readableBytes > 0 ? Data(buffer: body) : nil,
+            path: request.uri.path)
+        return Self.convert(await sessions.handle(mcpRequest))
+    }
+
+    private static func convert(_ response: MCP.HTTPResponse) -> Response {
+        var fields = HTTPFields()
+        for (name, value) in response.headers {
+            if let name = HTTPField.Name(name) { fields[name] = value }
+        }
+        let status = HTTPTypes.HTTPResponse.Status(code: response.statusCode)
+        if case .stream(let stream, _) = response {
+            return Response(status: status, headers: fields, body: ResponseBody { writer in
+                for try await chunk in stream {
+                    try await writer.write(ByteBuffer(bytes: chunk))
+                }
+                try await writer.finish(nil)
+            })
+        }
+        return Response(status: status, headers: fields, body: ResponseBody(byteBuffer: ByteBuffer(bytes: response.bodyData ?? Data())))
+    }
+
+    private static func error(_ status: HTTPTypes.HTTPResponse.Status, _ message: String) -> Response {
+        let body = Data(#"{"error":"\#(message)"}"#.utf8)
+        return Response(status: status, headers: [.contentType: "application/json"], body: ResponseBody(byteBuffer: ByteBuffer(bytes: body)))
+    }
+
+    static func isLoopback(_ host: String, port: Int) -> Bool {
+        guard let colon = host.lastIndex(of: ":") else { return false }
+        let name = host[..<colon].lowercased()
+        return (name == "127.0.0.1" || name == "localhost") && Int(host[host.index(after: colon)...]) == port
+    }
+
+    static func isAuthorized(_ authorization: String, token: String) -> Bool {
+        let parts = authorization.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+        guard parts.count == 2, parts[0].lowercased() == "bearer", !token.isEmpty else { return false }
+        let lhs = Array(parts[1].utf8), rhs = Array(token.utf8)
+        var difference = UInt8(truncatingIfNeeded: lhs.count ^ rhs.count)
+        for index in 0..<max(lhs.count, rhs.count) {
+            difference |= (index < lhs.count ? lhs[index] : 0) ^ (index < rhs.count ? rhs[index] : 0)
+        }
+        return difference == 0
+    }
+}
+
+/// One MCP server and transport per `Mcp-Session-Id`, as in the MCP SDK's own
+/// HTTP sample. A new session starts only with an `initialize` request.
+actor SessionStore {
+    private struct Session {
+        let server: Server
+        let transport: StatefulHTTPServerTransport
+    }
+
+    private struct FixedSessionID: SessionIDGenerator {
+        let id: String
+        func generateSessionID() -> String { id }
+    }
+
+    private let makeServer: @Sendable () async -> Server
+    private var sessions: [String: Session] = [:]
+
+    init(makeServer: @escaping @Sendable () async -> Server) {
+        self.makeServer = makeServer
+    }
+
+    func handle(_ request: MCP.HTTPRequest) async -> MCP.HTTPResponse {
+        if let id = request.header(HTTPHeaderName.sessionID), let session = sessions[id] {
+            let response = await session.transport.handleRequest(request)
+            if request.method.uppercased() == "DELETE", response.statusCode == 200 {
+                sessions.removeValue(forKey: id)
+            }
+            return response
+        }
+        if request.method.uppercased() == "POST", let body = request.body, Self.isInitialize(body) {
+            let id = UUID().uuidString
+            let transport = StatefulHTTPServerTransport(sessionIDGenerator: FixedSessionID(id: id))
+            let server = await makeServer()
+            do {
+                try await server.start(transport: transport)
+            } catch {
+                await transport.disconnect()
+                return .error(statusCode: 500, .internalError("Can't start a session: \(error)"))
+            }
+            sessions[id] = Session(server: server, transport: transport)
+            let response = await transport.handleRequest(request)
+            if case .error = response {
+                sessions.removeValue(forKey: id)
+                await transport.disconnect()
+            }
+            log("session \(id.prefix(8)) started (\(sessions.count) open)")
+            return response
+        }
+        if request.header(HTTPHeaderName.sessionID) != nil {
+            return .error(statusCode: 404, .invalidRequest("Session not found or expired."))
+        }
+        return .error(statusCode: 400, .invalidRequest("Missing \(HTTPHeaderName.sessionID) header."))
+    }
+
+    private static func isInitialize(_ body: Data) -> Bool {
+        guard let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { return false }
+        return object["method"] as? String == "initialize"
+    }
+}

@@ -53,6 +53,19 @@ struct AccountDisk {
         return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
+    /// The lock, or an error at once if another process holds it.
+    func tryLock() throws -> FileHandle {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let path = directory.appending(path: "lock").path
+        let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw SpikeError("can't open \(path): \(errno)") }
+        guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+            close(fd)
+            throw SpikeError("This sandbox is in use by another process.")
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
     // MARK: Checkpoints
 
     func list() throws -> [Checkpoint] {
