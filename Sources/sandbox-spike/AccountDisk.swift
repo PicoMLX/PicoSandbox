@@ -1,0 +1,211 @@
+import Darwin
+import Foundation
+
+/// One account's disk and its checkpoints, all APFS clones in one folder.
+///
+/// Files in `directory`:
+/// - `disk.ext4`: the writable disk the sandbox boots.
+/// - `checkpoints/<id>.ext4`: saved versions, where `<id>` is `<timestamp>-<label>`.
+/// - `restore.journal`: present only while a restore is in progress.
+/// - `lock`: held by whichever process is using this account.
+///
+/// Every operation runs with the account's lock held and the VM stopped, so a
+/// checkpoint is always taken from a cleanly unmounted disk.
+struct AccountDisk {
+    let directory: URL
+
+    var disk: URL { directory.appending(path: "disk.ext4") }
+    var checkpointsDirectory: URL { directory.appending(path: "checkpoints") }
+    private var journalURL: URL { directory.appending(path: "restore.journal") }
+    private var restoringURL: URL { directory.appending(path: "disk.restoring.ext4") }
+
+    /// Steps after which `--crash-after` kills the process, to test recovery.
+    enum Step: String, CaseIterable {
+        case journal, undo, clone, swap
+    }
+
+    struct Checkpoint {
+        var id: String
+        var url: URL
+        var allocatedBytes: Int
+        var created: Date
+    }
+
+    private struct Journal: Codable {
+        /// The disk image the account is being restored to.
+        var source: String
+        /// The checkpoint that keeps the state from before the restore.
+        var undo: String
+    }
+
+    // MARK: Lock
+
+    /// Holds an exclusive lock on the account until the returned handle is closed.
+    func lock() throws -> FileHandle {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let path = directory.appending(path: "lock").path
+        let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw SpikeError("can't open \(path): \(errno)") }
+        guard flock(fd, LOCK_EX) == 0 else {
+            close(fd)
+            throw SpikeError("can't lock \(path): \(errno)")
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    }
+
+    // MARK: Checkpoints
+
+    func list() throws -> [Checkpoint] {
+        guard FileManager.default.fileExists(atPath: checkpointsDirectory.path) else { return [] }
+        let keys: [URLResourceKey] = [.totalFileAllocatedSizeKey, .creationDateKey]
+        return try FileManager.default.contentsOfDirectory(at: checkpointsDirectory, includingPropertiesForKeys: keys)
+            .filter { $0.pathExtension == "ext4" && !$0.lastPathComponent.hasPrefix(".") }
+            .map { url in
+                let values = try url.resourceValues(forKeys: Set(keys))
+                return Checkpoint(
+                    id: url.deletingPathExtension().lastPathComponent,
+                    url: url,
+                    allocatedBytes: values.totalFileAllocatedSize ?? 0,
+                    created: values.creationDate ?? .distantPast
+                )
+            }
+            .sorted { $0.id < $1.id }
+    }
+
+    func checkpoint(id: String) throws -> Checkpoint {
+        guard let found = try list().first(where: { $0.id == id }) else {
+            throw SpikeError("no checkpoint \(id)")
+        }
+        return found
+    }
+
+    /// Saves the current disk as a new checkpoint.
+    @discardableResult
+    func createCheckpoint(label: String) throws -> Checkpoint {
+        guard FileManager.default.fileExists(atPath: disk.path) else {
+            throw SpikeError("this account has no disk yet")
+        }
+        let id = Self.checkpointID(label: label)
+        try cloneAtomically(disk, to: checkpointsDirectory.appending(path: "\(id).ext4"))
+        return try checkpoint(id: id)
+    }
+
+    // MARK: Restore
+
+    /// Replaces the disk with a clone of `source`, keeping the current disk as
+    /// a checkpoint labeled `undoLabel` so the restore can be undone.
+    ///
+    /// The journal is written first. If the process dies before the undo
+    /// checkpoint exists, `recover()` rolls back and nothing has changed; after
+    /// that, `recover()` finishes the restore.
+    @discardableResult
+    func restore(from source: URL, undoLabel: String, crashAfter: Step? = nil) throws -> Checkpoint {
+        guard FileManager.default.fileExists(atPath: disk.path) else {
+            throw SpikeError("this account has no disk yet")
+        }
+        let undo = Self.checkpointID(label: undoLabel)
+        try writeJournal(Journal(source: source.path, undo: undo))
+        crash(if: .journal, crashAfter)
+
+        try cloneAtomically(disk, to: checkpointsDirectory.appending(path: "\(undo).ext4"))
+        crash(if: .undo, crashAfter)
+
+        try finishRestore(from: source, crashAfter: crashAfter)
+        return try checkpoint(id: undo)
+    }
+
+    /// Completes or rolls back a restore that a previous process didn't finish.
+    /// Returns a description of what it did, or nil when there was nothing to do.
+    func recover() throws -> String? {
+        guard FileManager.default.fileExists(atPath: journalURL.path) else { return nil }
+        let journal = try JSONDecoder().decode(Journal.self, from: Data(contentsOf: journalURL))
+        let undoURL = checkpointsDirectory.appending(path: "\(journal.undo).ext4")
+        if FileManager.default.fileExists(atPath: undoURL.path) {
+            // The old disk is safe in the undo checkpoint: finish the restore.
+            try finishRestore(from: URL(filePath: journal.source), crashAfter: nil)
+            return "finished an interrupted restore (undo checkpoint \(journal.undo))"
+        } else {
+            // The swap never started, so the disk is unchanged: roll back.
+            try? FileManager.default.removeItem(at: restoringURL)
+            try FileManager.default.removeItem(at: journalURL)
+            try syncDirectory(directory)
+            return "rolled back an interrupted restore; the disk is unchanged"
+        }
+    }
+
+    private func finishRestore(from source: URL, crashAfter: Step?) throws {
+        try? FileManager.default.removeItem(at: restoringURL)
+        try clone(source, to: restoringURL)
+        crash(if: .clone, crashAfter)
+
+        // rename(2) replaces disk.ext4 in one step.
+        guard rename(restoringURL.path, disk.path) == 0 else {
+            throw SpikeError("can't replace the disk: \(errno)")
+        }
+        try syncDirectory(directory)
+        crash(if: .swap, crashAfter)
+
+        try FileManager.default.removeItem(at: journalURL)
+        try syncDirectory(directory)
+    }
+
+    // MARK: Files
+
+    private func writeJournal(_ journal: Journal) throws {
+        let temporary = directory.appending(path: ".restore.journal.tmp")
+        let data = try JSONEncoder().encode(journal)
+        FileManager.default.createFile(atPath: temporary.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: temporary)
+        try handle.write(contentsOf: data)
+        try handle.synchronize()
+        try handle.close()
+        guard rename(temporary.path, journalURL.path) == 0 else {
+            throw SpikeError("can't write the restore journal: \(errno)")
+        }
+        try syncDirectory(directory)
+    }
+
+    /// Clones under a temporary name, then renames, so a partial clone never
+    /// looks like a finished checkpoint.
+    private func cloneAtomically(_ source: URL, to destination: URL) throws {
+        let folder = destination.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let temporary = folder.appending(path: ".\(destination.lastPathComponent).tmp")
+        try? FileManager.default.removeItem(at: temporary)
+        try clone(source, to: temporary)
+        guard rename(temporary.path, destination.path) == 0 else {
+            throw SpikeError("can't move \(temporary.lastPathComponent) into place: \(errno)")
+        }
+        try syncDirectory(folder)
+    }
+
+    private func clone(_ source: URL, to destination: URL) throws {
+        guard clonefile(source.path, destination.path, 0) == 0 else {
+            throw SpikeError("clonefile \(source.lastPathComponent) failed: \(String(cString: strerror(errno)))")
+        }
+    }
+
+    private func syncDirectory(_ url: URL) throws {
+        let fd = open(url.path, O_RDONLY)
+        guard fd >= 0 else { throw SpikeError("can't open \(url.path): \(errno)") }
+        defer { close(fd) }
+        // F_FULLFSYNC asks the drive to flush too; fsync alone may not on macOS.
+        if fcntl(fd, F_FULLFSYNC) != 0 {
+            fsync(fd)
+        }
+    }
+
+    private func crash(if step: Step, _ crashAfter: Step?) {
+        guard step == crashAfter else { return }
+        print("simulated crash after step '\(step.rawValue)'")
+        fflush(stdout)
+        kill(getpid(), SIGKILL)
+    }
+
+    private static func checkpointID(label: String) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyyMMdd-HHmmss-SSS"
+        return "\(formatter.string(from: Date()))-\(label)"
+    }
+}
