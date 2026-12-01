@@ -24,6 +24,7 @@ actor SandboxPool {
     private struct Running {
         let container: LinuxContainer
         let lock: FileHandle
+        let proxy: EgressProxy?
         var lastUsed: ContinuousClock.Instant
     }
 
@@ -47,7 +48,9 @@ actor SandboxPool {
         try await withAccount(account) {
             let container = try await self.container(for: account)
             return try await SandboxHost.exec(
-                arguments, workingDirectory: workingDirectory, in: container, timeoutSeconds: timeoutSeconds)
+                arguments, workingDirectory: workingDirectory,
+                environment: self.host.network ? EgressProxy.guestEnvironment : [],
+                in: container, timeoutSeconds: timeoutSeconds)
         }
     }
 
@@ -114,6 +117,7 @@ actor SandboxPool {
         try await makeRoom()
         let disk = host.accountDisk(account)
         let lock = try disk.tryLock()
+        var proxy: EgressProxy?
         do {
             if let recovered = try disk.recover() { log("[\(account.name)] \(recovered)") }
             if !FileManager.default.fileExists(atPath: disk.disk.path) {
@@ -121,15 +125,19 @@ actor SandboxPool {
                 log("[\(account.name)] new disk")
             }
             let start = ContinuousClock.now
+            if host.network { proxy = try await EgressProxy.start(account: account.name) }
             // Without networking, create doesn't change the manager, so a copy is fine.
             var manager = self.manager
-            let container = try await host.makeContainer(account: account, disk: disk.disk, manager: &manager, image: image)
+            let container = try await host.makeContainer(
+                account: account, disk: disk.disk, manager: &manager, image: image, proxy: proxy)
             try await container.create()
             try await container.start()
-            running[account.name] = Running(container: container, lock: lock, lastUsed: .now)
-            log("[\(account.name)] booted in \(ContinuousClock.now - start)")
+            if proxy != nil { try await EgressProxy.startGuestForwarder(in: container) }
+            running[account.name] = Running(container: container, lock: lock, proxy: proxy, lastUsed: .now)
+            log("[\(account.name)] booted in \(ContinuousClock.now - start)\(proxy == nil ? "" : " with the filtered network")")
             return container
         } catch {
+            proxy?.stop()
             try? lock.close()
             throw error
         }
@@ -155,6 +163,7 @@ actor SandboxPool {
         } catch {
             log("[\(name)] stop failed: \(error)")
         }
+        entry.proxy?.stop()
         try? entry.lock.close()
     }
 

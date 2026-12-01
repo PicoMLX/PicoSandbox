@@ -173,6 +173,54 @@ Started 2026-11-30. These are results from the command-line spike (`sandbox-spik
 - **Fix here:** the app now makes a new token at every launch, as DBngin does. Pico re-reads the published token before every turn, so it reconnects. Checked twice: after a restart, A's file was still there and B's command ran.
 - **Still open in PicoCore:** this affects any HTTP MCP server that forgets sessions. PicoXcodeBridge, for example, ends a session after 30 idle minutes.
 
+## The filtered network (2026-11-30)
+
+**How it works:**
+- **No network device.** Sandboxes still have no network device, so there's no route out of the VM.
+- **The way out:** with `--network` (off by default), each running sandbox gets its own HTTP(S) proxy on the Mac (`EgressProxy`), listening on a Unix socket.
+  - Containerization relays that socket into the guest (`UnixSocketConfiguration`, direction `.into`).
+  - A small Perl forwarder in the guest listens on `127.0.0.1:3128`. Ubuntu's minimal image has `perl-base`, but no socat or Python.
+  - Commands get `http_proxy`/`https_proxy`.
+- **What the proxy handles:**
+  - **HTTPS:** goes through `CONNECT`, so the proxy sees the host name but never the content.
+  - **Plain HTTP:** forwarded on port 80, one request per connection. Ubuntu's mirror uses HTTP, so this is needed.
+- **The policy** (`EgressProxy.isAllowed`):
+  - The proxy resolves names on the Mac and checks every address. It then connects to the address it checked, so a name can't be re-pointed in between.
+  - Only public unicast addresses on ports 80 and 443 are allowed.
+  - Blocked:
+    - IPv4 loopback, private ranges, carrier-grade NAT, link-local (including 169.254.169.254), multicast, reserved, documentation and benchmarking ranges;
+    - IPv6 outside 2000::/3;
+    - special blocks inside 2000::/3 (2001::/23, 2001:db8::/32, 6to4, 3fff::/20);
+    - the Mac's own current addresses, read from `getifaddrs` on every connection.
+  - IPv4-mapped and NAT64 addresses are checked as the IPv4 address inside them.
+- **Policy tests:** `Tests/SandboxCoreTests/EgressPolicyTests.swift`, 8 tests with 55 cases. Run them with `swift test --filter EgressPolicyTests`.
+
+**Live checks (`scripts/network-test.sh`):**
+- **Real workflows (`tools`), in one 18 s command:**
+  - `apt-get update` fetched 36.7 MB in 3 s, and `apt-get install` added `ca-certificates`, `curl`, `git` and `python3-pip`;
+  - `curl https://example.com` returned 200;
+  - `git clone` of a GitHub repo over HTTPS;
+  - `pip download six`;
+  - the npm registry answered over HTTPS.
+  - The proxy logged 63 HTTP requests to `ports.ubuntu.com` and one HTTPS tunnel each to github.com, pypi.org, files.pythonhosted.org, registry.npmjs.org and example.com.
+- **Blocked (`blocked`), all refused with 403:**
+  - every one of the Mac's own addresses: its LAN IPv4 addresses, nine public IPv6 addresses, unique-local and link-local;
+  - `192.168.1.1`, `10.0.0.1`, `172.16.0.1`, `169.254.169.254`, `fe80::1`, `fd00::1` and `100.100.100.100`;
+  - `[::ffff:127.0.0.1]`, and `localtest.me` (which resolves to 127.0.0.1);
+  - ports 8080 and 8443.
+  - `https://example.com` still worked.
+  - Through the proxy explicitly, `localhost`, `127.0.0.1`, `[::1]`, `2130706433`, `0x7f000001`, `0.0.0.0` and `localhost:7426` were all refused.
+  - Without the proxy, those loopback names reach only the VM's own loopback, where nothing listens.
+- **Through the MCP server** (`serve --network`):
+  - the sandbox booted "with the filtered network" in 0.32 s;
+  - `CONNECT example.com:443` got 200 and `http://192.168.1.1/` got 403, each logged against the account's hashed name.
+
+**Limits and open points:**
+- **HTTP(S) only.** SSH, raw TCP, UDP, ping and the guest's own DNS don't work: there's no route, and names resolve only on the Mac, through the proxy. `git` over SSH won't work; HTTPS remotes do.
+- **The router's public IPv4.** If the router forwards port 80 or 443 to this Mac, a sandbox could reach the Mac through the public IPv4 address, which isn't one of the Mac's own addresses. Blocking it means learning that address (for example over STUN). Not done.
+- **No allow list or bandwidth limit yet.** The network default (on or off, and whether to use an allow list) is still decision 4 in the plan.
+- **The proxy sees host names, not content,** and logs one line per connection.
+
 ## Not done yet
 
 - A Developer ID-signed app, and a run on macOS 26 (only 27.2.1 is tested).

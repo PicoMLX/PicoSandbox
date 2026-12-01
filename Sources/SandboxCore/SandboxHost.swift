@@ -23,6 +23,8 @@ struct SandboxHost {
     var debugKernel: Bool
     var cpus: Int
     var memoryMiB: UInt64
+    /// Whether sandboxes reach the internet through `EgressProxy`. Off: no way out at all.
+    var network = false
 
     var store: URL { root.appending(path: "store") }
     var snapshotsDirectory: URL { store.appending(path: "snapshots") }
@@ -83,14 +85,19 @@ struct SandboxHost {
         }
         let cloned = clock.now
 
-        let container = try await makeContainer(account: account, disk: disk, manager: &manager, image: image)
+        let proxy = network ? try await EgressProxy.start(account: account.name) : nil
+        defer { proxy?.stop() }
+        let container = try await makeContainer(account: account, disk: disk, manager: &manager, image: image, proxy: proxy)
 
         do {
             try await container.create()
             try await container.start()
+            if proxy != nil { try await EgressProxy.startGuestForwarder(in: container) }
             let booted = clock.now
 
-            let result = try await Self.exec(["/bin/sh", "-c", command], in: container, timeoutSeconds: timeoutSeconds)
+            let result = try await Self.exec(
+                ["/bin/sh", "-c", command], environment: network ? EgressProxy.guestEnvironment : [],
+                in: container, timeoutSeconds: timeoutSeconds)
             let ran = clock.now
 
             try await container.stop()
@@ -113,9 +120,11 @@ struct SandboxHost {
         }
     }
 
-    /// A container for the account's disk, created but not started.
+    /// A container for the account's disk, created but not started. With a `proxy`, its socket
+    /// is relayed into the guest; there is still no network device.
     func makeContainer(
-        account: Account, disk: URL, manager: inout ContainerManager, image: Containerization.Image
+        account: Account, disk: URL, manager: inout ContainerManager, image: Containerization.Image,
+        proxy: EgressProxy? = nil
     ) async throws -> LinuxContainer {
         // ContainerManager writes the boot log to store/containers/<id>/.
         let id = "pico-\(account.name)"
@@ -136,6 +145,12 @@ struct SandboxHost {
             // The sandbox idles; commands run through exec.
             config.process.arguments = ["sleep", "infinity"]
             config.process.workingDirectory = "/root"
+            if let proxy {
+                config.sockets = [UnixSocketConfiguration(
+                    source: URL(filePath: proxy.socketPath),
+                    destination: URL(filePath: EgressProxy.guestSocketPath),
+                    direction: .into)]
+            }
         }
     }
 
@@ -147,7 +162,7 @@ struct SandboxHost {
     /// Runs `arguments` in the sandbox as root. The host kills the process if
     /// it hasn't exited after `timeoutSeconds`.
     static func exec(
-        _ arguments: [String], workingDirectory: String = "/root",
+        _ arguments: [String], workingDirectory: String = "/root", environment: [String] = [],
         in container: LinuxContainer, timeoutSeconds: Int64
     ) async throws -> ExecResult {
         let stdout = OutputBuffer()
@@ -155,7 +170,7 @@ struct SandboxHost {
         let process = try await container.exec("exec-\(UUID().uuidString.prefix(8).lowercased())") { config in
             config.arguments = arguments
             config.workingDirectory = workingDirectory
-            config.environmentVariables = ["PATH=\(LinuxProcessConfiguration.defaultPath)", "HOME=/root"]
+            config.environmentVariables = ["PATH=\(LinuxProcessConfiguration.defaultPath)", "HOME=/root"] + environment
             config.stdout = stdout
             config.stderr = stderr
         }

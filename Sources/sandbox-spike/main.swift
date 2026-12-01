@@ -1,3 +1,3 @@
 import SandboxCore
 
-await SandboxSpike.main()
+await SandboxSpike.runFromCommandLine()

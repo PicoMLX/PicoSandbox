@@ -13,6 +13,23 @@ public struct SandboxSpike: AsyncParsableCommand {
     )
 
     public init() {}
+
+    /// Parses the process's arguments and runs the command, as `AsyncParsableCommand.main()`
+    /// does. It lives here so the parsing and the async check happen in this module: called
+    /// from the executable, `main()` resolved to ParsableCommand's synchronous version, which
+    /// refuses async subcommands.
+    public static func runFromCommandLine() async {
+        do {
+            var command = try parseAsRoot()
+            if var asyncCommand = command as? AsyncParsableCommand {
+                try await asyncCommand.run()
+            } else {
+                try command.run()
+            }
+        } catch {
+            exit(withError: error)
+        }
+    }
 }
 
 struct Serve: AsyncParsableCommand {
@@ -218,10 +235,14 @@ struct HostOptions: ParsableArguments {
     @Option(help: "Memory per sandbox in MiB, before vminitd's overhead.")
     var memory: UInt64 = 1024
 
+    @Flag(help: "Let sandboxes reach the internet through the filtering proxy (HTTP and HTTPS only; never the Mac, the LAN or link-local).")
+    var network = false
+
     var host: SandboxHost {
         let root = root.map { URL(filePath: $0) }
             ?? URL.applicationSupportDirectory.appending(path: "PicoSandbox")
-        return SandboxHost(root: root, baseImage: image, debugKernel: debugKernel, cpus: cpus, memoryMiB: memory)
+        return SandboxHost(
+            root: root, baseImage: image, debugKernel: debugKernel, cpus: cpus, memoryMiB: memory, network: network)
     }
 }
 
