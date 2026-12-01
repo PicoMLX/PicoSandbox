@@ -111,7 +111,8 @@ Started 2026-11-30. These are results from the command-line spike (`sandbox-spik
 - **The server:**
   - MCP over streamable HTTP on 127.0.0.1:7438, with the same request checks as PicoXcodeBridge: no Origin header, a loopback Host, and a bearer token compared in constant time.
   - One MCP session per client, through the SDK's `StatefulHTTPServerTransport`. A stateless server would refuse a second `initialize`, so a reconnect would fail.
-  - The token lives in `server-token` (mode 0600). The port and token go to `discovery.json`, because a command-line tool can't write to an app group's defaults.
+  - A new token is made at every launch and never stored, so Pico reconnects after a restart. See "Through Pico Server" below.
+  - The command-line tool writes the port and token to `discovery.json`, because it can't write to an app group's defaults. The app publishes them to the app group.
 - **Accounts:**
   - The account comes from `_meta["pico.ai/user"]` on every `tools/call`. A call without it is rejected.
   - The ID is hashed into the sandbox name (`u-<16 hex>`), so it never appears in paths or logs.
@@ -133,12 +134,48 @@ Started 2026-11-30. These are results from the command-line spike (`sandbox-spik
 - **Through PicoCore's real tool path:** PicoCore branch `claude/pico-sandbox`, `PicoSandboxTests.twoAccountsGetSeparateSandboxes`, passed against this server. It covered discovery, the token, `_meta` from `ToolExecutionContext.userID`, the preset's approval flags, and two accounts with separate disks.
 - **Timing:** an account's first call boots its VM in about 0.3 s. Later calls take 0.008–0.03 s.
 
+## The signed app
+
+- **Build:** "Pico Sandbox" (`App/`, `PicoSandbox.xcodeproj`) is a menu-bar app that links `SandboxCore`, the same code the command-line tool uses.
+  - It signs automatically with team TPKP4XK352, hardened runtime and no App Sandbox.
+  - Its entitlements are the app group `group.com.starlingprotocol.pico` and virtualization.
+  - Bundle ID `com.starlingprotocol.pico-sandbox`. Xcode registered the app ID and the group.
+- **Behavior:**
+  - It serves on 127.0.0.1:7438.
+  - It writes `picoSandbox.discovery` (version, port, token, status) to the app group, and marks it `stopped` on Quit after shutting every sandbox down cleanly.
+- **Checks:**
+  - `scripts/mcp-smoke.py` passes 10 of 10 against it.
+  - VMs boot in about 0.3 s inside the signed app.
+
+## Through Pico Server (2026-11-30)
+
+**Setup:**
+- Pico Server Debug from `main` b16419aa, with PicoCore 2b78b84a and the app group `.pico`.
+- Sign-in on, with two new test accounts.
+- The Pico Sandbox integration was added from the catalog, and Inkling-2-Mini answered.
+
+**All passed:**
+- **Tools offered:** both accounts see the seven tools through Pico Server's `/mcp`. `read_file` and `list_checkpoints` don't ask; the other five require approval.
+- **Approve (Responses API):** account A asked for `echo marker > /root/live.txt && cat /root/live.txt`. The turn paused with `mcp_approval_request`, and once approved the sandbox returned the marker.
+  - The sandbox log shows a new disk for A's account.
+- **Separate accounts:** account B, approved, ran `cat /root/live.txt` and got "No such file", in its own new sandbox.
+- **Decline:** B's declined `touch` never reached the sandbox. The log has no call for it, and a later `ls` showed no file.
+- **At the same time:** both accounts ran `sleep 3; …` in parallel. Each call took 3.04 s, and both finished in the same second.
+- **Web UI:** account A connected with its access key at `127.0.0.1:7426`.
+  - Pico's approval card showed the exact command. **Allow once** ran it, and the reply showed A's marker.
+  - **Deny** on a second command showed "Declined", and nothing reached the sandbox.
+- **Idle shutdown:** B's VM shut down after 60 s without a call.
+
+**Found: reconnecting after a restart failed, and is fixed on the sandbox side.**
+- When the app restarted with the same port and token, Pico Server's next call got "Transport error: Session expired", and every retry got "Bad request".
+- PicoCore's `MCPClientManager.ensureConnected` replaces a connection only when its address or token changes, or when a legacy SSE stream drops.
+- When a streamable-HTTP server forgets the session, the MCP spec says the client starts a new one with `initialize`. PicoCore doesn't, so the connection stays broken until Pico restarts.
+- **Fix here:** the app now makes a new token at every launch, as DBngin does. Pico re-reads the published token before every turn, so it reconnects. Checked twice: after a restart, A's file was still there and B's command ran.
+- **Still open in PicoCore:** this affects any HTTP MCP server that forgets sessions. PicoXcodeBridge, for example, ends a session after 30 idle minutes.
+
 ## Not done yet
 
 - A Developer ID-signed app, and a run on macOS 26 (only 27.2.1 is tested).
-- **Through Pico Server:** a real approve and decline flow, concurrent calls from two signed-in accounts, and a reconnect. This needs the server's discovery in Pico Server's app group:
-  - That needs a signed app with the app-group entitlement. A command-line tool can't write there.
-  - Note that Pico Server uses `group.com.starlingprotocol.picomlx`, while PicoXcodeBridge publishes to `group.com.starlingprotocol.pico`.
 - The benchmark with a Pico model loaded and generating, and the build benchmark, which needs the `node:22-bookworm` image (381 MB, not downloaded yet).
 - The `container run` baseline, which needs Apple's `container` CLI installed.
 - Licences for the kernel and `vminitd`.

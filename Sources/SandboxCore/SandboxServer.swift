@@ -3,6 +3,68 @@ import HTTPTypes
 import Hummingbird
 import MCP
 import NIOCore
+import ServiceLifecycle
+
+/// What the app and the command-line tool run: the sandbox pool behind the MCP
+/// server, until the calling task is cancelled.
+public enum SandboxService {
+    /// The data folder: kernels, images, account disks and the token.
+    public static var defaultRoot: URL {
+        URL.applicationSupportDirectory.appending(path: "PicoSandbox")
+    }
+
+    /// The defaults key Pico reads in its app group, and the JSON it expects there.
+    public static let discoveryKey = "picoSandbox.discovery"
+
+    public static func discoveryJSON(port: Int, token: String, status: String) throws -> Data {
+        try JSONSerialization.data(
+            withJSONObject: ["version": 1, "port": port, "token": token, "status": status] as [String: Any],
+            options: [.sortedKeys])
+    }
+
+    /// Serves until cancelled, then shuts down every sandbox cleanly. Calls `onListening`
+    /// with the port and token once the server accepts connections.
+    public static func serve(
+        root: URL = defaultRoot, port: Int, idleSeconds: Int, maxRunning: Int,
+        onListening: @escaping @Sendable (_ port: Int, _ token: String) async -> Void
+    ) async throws {
+        let host = SandboxHost(
+            root: root, baseImage: SandboxHost.defaultBaseImage, debugKernel: false, cpus: 2, memoryMiB: 1024)
+        try await serve(host: host, port: port, idleSeconds: idleSeconds, maxRunning: maxRunning, onListening: onListening)
+    }
+
+    static func serve(
+        host: SandboxHost, port: Int, idleSeconds: Int, maxRunning: Int,
+        onListening: @escaping @Sendable (_ port: Int, _ token: String) async -> Void
+    ) async throws {
+        let token = newToken()
+        let pool = try await SandboxPool(host: host, idleTimeout: .seconds(idleSeconds), maxRunning: maxRunning)
+        let server = SandboxServer(port: port, token: token, pool: pool)
+        let reaper = Task { await pool.reapIdle() }
+        defer { reaper.cancel() }
+        do {
+            try await server.run { port in
+                log("serving http://127.0.0.1:\(port)/mcp")
+                await onListening(port, token)
+            }
+        } catch {
+            await pool.shutDownAll()
+            throw error
+        }
+        await pool.shutDownAll()
+    }
+
+    /// A new bearer token for each launch, never stored. Pico re-reads the published token
+    /// before every turn, so a new one makes it reconnect after the app restarts. Its MCP
+    /// client doesn't start a new session when a server forgets the old one, so with a kept
+    /// token every call would fail with "Session expired" until Pico itself restarted.
+    static func newToken() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        arc4random_buf(&bytes, bytes.count)
+        return Data(bytes).base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+    }
+}
 
 /// MCP over streamable HTTP on 127.0.0.1, at `/mcp`, with one MCP session per
 /// client. The request checks are the ones PicoXcodeBridge uses: no Origin
@@ -18,14 +80,26 @@ final class SandboxServer: Sendable {
         self.sessions = SessionStore { await SandboxTools.makeServer(pool: pool) }
     }
 
-    func run() async throws {
+    /// Listens until the task is cancelled, then shuts down gracefully, as PicoXcodeBridge does.
+    func run(onListening: @escaping @Sendable (Int) async -> Void) async throws {
         let app = Application(
             responder: CallbackResponder { [self] (request: Request, _: BasicRequestContext) in
                 await respond(to: request)
             },
-            configuration: ApplicationConfiguration(address: .hostname("127.0.0.1", port: port))
+            configuration: ApplicationConfiguration(address: .hostname("127.0.0.1", port: port)),
+            onServerRunning: { channel in
+                await onListening(channel.localAddress?.port ?? self.port)
+            }
         )
-        try await app.runService()
+        // The group runs in its own task so that cancelling `run` shuts the server down
+        // gracefully instead of cancelling its connections mid-write.
+        let group = ServiceGroup(services: [app], logger: app.logger)
+        let running = Task { try await group.run() }
+        try await withTaskCancellationHandler {
+            try await running.value
+        } onCancel: {
+            Task { await group.triggerGracefulShutdown() }
+        }
     }
 
     func respond(to request: Request) async -> Response {

@@ -1,9 +1,9 @@
 import ArgumentParser
 import Foundation
 
-@main
-struct SandboxSpike: AsyncParsableCommand {
-    static let configuration = CommandConfiguration(
+/// The command-line tool. Its `main.swift` calls `SandboxSpike.main()`.
+public struct SandboxSpike: AsyncParsableCommand {
+    public static let configuration = CommandConfiguration(
         commandName: "sandbox-spike",
         abstract: "Phase 0 spike: per-account Linux sandboxes on Containerization.",
         subcommands: [
@@ -11,6 +11,8 @@ struct SandboxSpike: AsyncParsableCommand {
             Bench.self, SaveProbe.self, Serve.self,
         ]
     )
+
+    public init() {}
 }
 
 struct Serve: AsyncParsableCommand {
@@ -27,43 +29,21 @@ struct Serve: AsyncParsableCommand {
     var maxRunning = 2
 
     func run() async throws {
-        let host = options.host
-        let token = try Self.token(in: host.root)
-        let pool = try await SandboxPool(host: host, idleTimeout: .seconds(idleSeconds), maxRunning: maxRunning)
-        let server = SandboxServer(port: port, token: token, pool: pool)
-
-        // Where a signed app would publish to the shared app group. A command-line
-        // tool can't reach the app group's defaults, so it writes a file instead.
-        let discovery = host.root.appending(path: "discovery.json")
-        let published: [String: Any] = ["version": 1, "port": port, "token": token, "status": "running"]
-        try JSONSerialization.data(withJSONObject: published, options: [.sortedKeys]).write(to: discovery)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: discovery.path)
-        log("serving http://127.0.0.1:\(port)/mcp; port and token in \(discovery.path)")
-
-        let reaper = Task { await pool.reapIdle() }
-        defer { reaper.cancel() }
-        do {
-            try await server.run()
-        } catch {
-            await pool.shutDownAll()
-            throw error
+        let root = options.host.root
+        try await SandboxService.serve(
+            host: options.host, port: port, idleSeconds: idleSeconds, maxRunning: maxRunning
+        ) { port, token in
+            // The app publishes to the shared app group. A command-line tool can't
+            // reach the app group's defaults, so it writes a file instead.
+            let discovery = root.appending(path: "discovery.json")
+            do {
+                try SandboxService.discoveryJSON(port: port, token: token, status: "running").write(to: discovery)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: discovery.path)
+                log("port and token in \(discovery.path)")
+            } catch {
+                log("can't write \(discovery.path): \(error)")
+            }
         }
-        await pool.shutDownAll()
-    }
-
-    /// The bearer token, made once and kept in `server-token` (mode 0600).
-    static func token(in root: URL) throws -> String {
-        let file = root.appending(path: "server-token")
-        if let token = try? String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
-            return token
-        }
-        var bytes = [UInt8](repeating: 0, count: 32)
-        arc4random_buf(&bytes, bytes.count)
-        let token = Data(bytes).base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        FileManager.default.createFile(atPath: file.path, contents: Data(token.utf8), attributes: [.posixPermissions: 0o600])
-        return token
     }
 }
 
