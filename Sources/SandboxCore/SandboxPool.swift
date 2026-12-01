@@ -8,6 +8,8 @@ import Foundation
 /// - A sandbox boots on its account's first command and shuts down after
 ///   `idleTimeout` without one. The benchmarks put a cold boot at about 0.3 s
 ///   and show that only shutdown gives memory back, so idle sandboxes stop soon.
+///   Each running sandbox has its own idle timer, restarted after every
+///   operation, so with no sandboxes running the pool sets no timers at all.
 /// - At most `maxRunning` VMs run or boot at once. A new one shuts down the
 ///   least recently used idle one; when all are busy or booting, the call fails.
 /// - While a VM runs, the server holds its account's lock, so the command-line
@@ -36,7 +38,9 @@ actor SandboxPool {
     /// count toward `maxRunning`; otherwise first commands from several accounts at once
     /// would all pass the check and boot.
     private var starting: Set<String> = []
-    /// Shutdowns in progress, wherever they started (the reaper, making room, a checkpoint),
+    /// For each running sandbox, the task that stops it once it has been idle for `idleTimeout`.
+    private var idleTimers: [String: Task<Void, Never>] = [:]
+    /// Shutdowns in progress, wherever they started (an idle timer, making room, a checkpoint),
     /// so `shutDownAll` can wait for every VM to stop. A stopping VM still holds its memory,
     /// so it counts toward `maxRunning` too. Each shutdown removes its own entry before it
     /// finishes, so whoever awaits it sees the slot free.
@@ -100,25 +104,35 @@ actor SandboxPool {
 
     // MARK: Lifecycle
 
-    /// Shuts down sandboxes idle longer than `idleTimeout`, until cancelled.
-    func reapIdle() async {
-        while !Task.isCancelled {
-            try? await Task.sleep(for: .seconds(2))
-            let now = ContinuousClock.now
-            let idle = running.filter { now - $0.value.lastUsed > idleTimeout }.map(\.key)
-            for name in idle where running[name] != nil && !busy.contains(name) {
-                busy.insert(name)
-                await shutDown(name)
-                release(name)
-                log("[\(name)] shut down after \(idleTimeout) idle")
-            }
+    /// Stops every running VM, and waits for shutdowns that other callers started.
+    func shutDownAll() async {
+        for timer in idleTimers.values { timer.cancel() }
+        idleTimers.removeAll()
+        for name in Array(running.keys) { await shutDown(name) }
+        for stop in Array(stopping.values) { await stop.value }
+    }
+
+    /// Restarts `name`'s idle timer, after each operation on a running sandbox.
+    private func restartIdleTimer(_ name: String) {
+        idleTimers[name]?.cancel()
+        guard running[name] != nil else {
+            idleTimers[name] = nil
+            return
+        }
+        idleTimers[name] = Task { [idleTimeout] in
+            do { try await Task.sleep(for: idleTimeout) } catch { return }
+            await self.stopIfIdle(name)
         }
     }
 
-    /// Stops every running VM, and waits for shutdowns that other callers started.
-    func shutDownAll() async {
-        for name in Array(running.keys) { await shutDown(name) }
-        for stop in Array(stopping.values) { await stop.value }
+    private func stopIfIdle(_ name: String) async {
+        // A sandbox in use now gets a new timer when its operation ends.
+        guard let entry = running[name], !busy.contains(name),
+              ContinuousClock.now - entry.lastUsed >= idleTimeout else { return }
+        busy.insert(name)
+        await shutDown(name)
+        release(name)
+        log("[\(name)] shut down after \(idleTimeout) idle")
     }
 
     /// The account's running VM, booted if needed.
@@ -193,6 +207,7 @@ actor SandboxPool {
             await stopping[name]?.value
             return
         }
+        idleTimers.removeValue(forKey: name)?.cancel()
         // Isolated to the pool, so it can't start before `stopping` holds it, and it gives
         // the slot back before anyone awaiting it resumes.
         let stop = Task {
@@ -218,6 +233,7 @@ actor SandboxPool {
                 entry.lastUsed = .now
                 running[account.name] = entry
             }
+            restartIdleTimer(account.name)
             release(account.name)
         }
         return try await body()
