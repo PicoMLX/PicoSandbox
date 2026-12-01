@@ -8,7 +8,7 @@ public struct SandboxSpike: AsyncParsableCommand {
         abstract: "Phase 0 spike: per-account Linux sandboxes on Containerization.",
         subcommands: [
             Setup.self, Run.self, CreateCheckpoint.self, ListCheckpoints.self, Restore.self, Reset.self,
-            Bench.self, SaveProbe.self, Serve.self,
+            Bench.self, SaveProbe.self, Serve.self, Provision.self,
         ]
     )
 
@@ -29,6 +29,29 @@ public struct SandboxSpike: AsyncParsableCommand {
         } catch {
             exit(withError: error)
         }
+    }
+}
+
+struct Provision: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        abstract: "Build a named base disk by running a script in a fresh sandbox with the filtered network."
+    )
+
+    @OptionGroup var options: HostOptions
+    @Argument(help: "The base's name, such as tools.")
+    var name: String
+    @Option(help: "The script to run as root, such as images/tools.sh.")
+    var script: String
+    @Option(help: "Seconds before the script is stopped.")
+    var timeout: Int64 = 3600
+
+    func run() async throws {
+        _ = try Account(name)  // a-z, 0-9 and '-'
+        let (base, result, seconds) = try await options.host.provision(
+            name: name, script: URL(filePath: script), timeoutSeconds: timeout)
+        print(result.stdout.split(separator: "\n", omittingEmptySubsequences: false).suffix(25).joined(separator: "\n"))
+        let allocated = (try? base.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0
+        print(String(format: "built %@ in %.0f s; %d MB on the Mac", base.lastPathComponent, seconds, allocated / 1_048_576))
     }
 }
 
@@ -238,11 +261,15 @@ struct HostOptions: ParsableArguments {
     @Flag(help: "Let sandboxes reach the internet through the filtering proxy (HTTP and HTTPS only; never the Mac, the LAN or link-local).")
     var network = false
 
+    @Option(help: "The provisioned base for new and reset sandboxes; the plain image until it's built. Pass an empty string for the plain image.")
+    var base = "tools"
+
     var host: SandboxHost {
         let root = root.map { URL(filePath: $0) }
             ?? URL.applicationSupportDirectory.appending(path: "PicoSandbox")
         return SandboxHost(
-            root: root, baseImage: image, debugKernel: debugKernel, cpus: cpus, memoryMiB: memory, network: network)
+            root: root, baseImage: image, debugKernel: debugKernel, cpus: cpus, memoryMiB: memory, network: network,
+            baseName: base.isEmpty ? nil : base)
     }
 }
 

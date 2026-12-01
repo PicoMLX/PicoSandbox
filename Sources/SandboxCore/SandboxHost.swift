@@ -25,6 +25,9 @@ struct SandboxHost {
     var memoryMiB: UInt64
     /// Whether sandboxes reach the internet through `EgressProxy`. Off: no way out at all.
     var network = false
+    /// The provisioned base that new and reset sandboxes start from (`bases/<name>.ext4`, made by
+    /// `provision`). Until it's built, they start from the plain image.
+    var baseName: String? = "tools"
 
     var store: URL { root.appending(path: "store") }
     var basesDirectory: URL { store.appending(path: "bases") }
@@ -55,7 +58,60 @@ struct SandboxHost {
             network: nil
         )
         let image = try await manager.imageStore.get(reference: baseImage, pull: true)
-        return (manager, image, try await journaledBase(for: image))
+        let imageBase = try await journaledBase(for: image)
+        if let baseName {
+            let named = basesDirectory.appending(path: "\(baseName).ext4")
+            if FileManager.default.fileExists(atPath: named.path) { return (manager, image, named) }
+        }
+        return (manager, image, imageBase)
+    }
+
+    /// Builds the named base: boots a copy of the plain image's journaled base with the filtered
+    /// network, runs `script` as root, shuts the VM down cleanly, and keeps the disk as
+    /// `bases/<name>.ext4`, with the script's output beside it. New and reset sandboxes clone it;
+    /// existing ones keep their disks.
+    func provision(name: String, script: URL, timeoutSeconds: Int64) async throws -> (base: URL, result: ExecResult, seconds: Double) {
+        let clock = ContinuousClock()
+        let start = clock.now
+        var host = self
+        host.baseName = nil
+        var (manager, image, imageBase) = try await host.prepare()
+        let building = basesDirectory.appending(path: ".\(name).building.ext4")
+        try? FileManager.default.removeItem(at: building)
+        try Self.cloneBase(imageBase, to: building)
+
+        let account = try Account("build-\(name)")
+        let proxy = try await EgressProxy.start(account: account.name)
+        defer { proxy.stop() }
+        let container = try await makeContainer(account: account, disk: building, manager: &manager, image: image, proxy: proxy)
+        let result: ExecResult
+        do {
+            try await container.create()
+            try await container.start()
+            try await EgressProxy.startGuestForwarder(in: container)
+            try await container.copyIn(from: script, to: URL(filePath: "/tmp/provision.sh"))
+            result = try await Self.exec(
+                ["/bin/sh", "/tmp/provision.sh"], environment: EgressProxy.guestEnvironment,
+                in: container, timeoutSeconds: timeoutSeconds)
+            _ = try await Self.exec("rm -f /tmp/provision.sh; sync", in: container, timeoutSeconds: 30)
+            try await container.stop()
+        } catch {
+            try? await container.stop()
+            try? FileManager.default.removeItem(at: building)
+            throw error
+        }
+
+        let output = "\(result.stdout)\n--- stderr\n\(result.stderr)\n--- exit \(result.exitCode)\n"
+        try? output.write(to: basesDirectory.appending(path: "\(name).log"), atomically: true, encoding: .utf8)
+        guard result.exitCode == 0, !result.timedOut else {
+            try? FileManager.default.removeItem(at: building)
+            throw SpikeError("The \(name) script failed (exit \(result.exitCode)); see bases/\(name).log.")
+        }
+        let base = basesDirectory.appending(path: "\(name).ext4")
+        guard rename(building.path, base.path) == 0 else {
+            throw SpikeError("can't move the \(name) base into place: \(errno)")
+        }
+        return (base, result, (clock.now - start).seconds)
     }
 
     /// The base image as ext4 with a JBD2 journal, so a crash while a sandbox writes leaves a
@@ -180,6 +236,13 @@ struct SandboxHost {
         }
     }
 
+    /// Defaults for a model running commands: no pagers, colour or update notices, and no
+    /// interactive installers.
+    static let agentEnvironment = [
+        "PAGER=cat", "GIT_PAGER=cat", "NO_COLOR=1", "TERM=dumb", "DEBIAN_FRONTEND=noninteractive",
+        "PIP_DISABLE_PIP_VERSION_CHECK=1", "NPM_CONFIG_UPDATE_NOTIFIER=false", "NPM_CONFIG_FUND=false",
+    ]
+
     /// Runs a shell command with `/bin/sh -c`.
     static func exec(_ command: String, in container: LinuxContainer, timeoutSeconds: Int64) async throws -> ExecResult {
         try await exec(["/bin/sh", "-c", command], in: container, timeoutSeconds: timeoutSeconds)
@@ -196,7 +259,8 @@ struct SandboxHost {
         let process = try await container.exec("exec-\(UUID().uuidString.prefix(8).lowercased())") { config in
             config.arguments = arguments
             config.workingDirectory = workingDirectory
-            config.environmentVariables = ["PATH=\(LinuxProcessConfiguration.defaultPath)", "HOME=/root"] + environment
+            config.environmentVariables = ["PATH=\(LinuxProcessConfiguration.defaultPath)", "HOME=/root"]
+                + Self.agentEnvironment + environment
             config.stdout = stdout
             config.stderr = stderr
         }

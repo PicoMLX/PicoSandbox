@@ -223,6 +223,30 @@ Started 2026-11-30. These are results from the command-line spike (`sandbox-spik
 - **No allow list or bandwidth limit yet.** The network default (on or off, and whether to use an allow list) is still decision 4 in the plan.
 - **The proxy sees host names, not content,** and logs one line per connection.
 
+## The tools image (2026-11-30)
+
+**How it's built:**
+- With no Docker on the Mac, `sandbox-spike provision <name> --script <file>` builds a named base inside a sandbox:
+  - it boots a fresh copy of the journaled Ubuntu base with the filtered network and runs the script as root;
+  - it shuts the VM down cleanly and keeps the disk as `store/bases/<name>.ext4`, with the script's output in `<name>.log`.
+- New and reset sandboxes clone `tools` automatically once it exists, and the plain image until then. Existing sandboxes keep their disks.
+- `images/tools.sh` follows the plan's base image list. Node 22, uv and DuckDB are checked against their published SHA-256 before installing: nodejs.org's `SHASUMS256.txt`, and the asset digests in GitHub's release API.
+- Commands in every sandbox also get the defaults suited to a model: `PAGER=cat`, `GIT_PAGER=cat`, `NO_COLOR=1`, `TERM=dumb`, `DEBIAN_FRONTEND=noninteractive`, and no pip or npm notices.
+
+**Result:**
+- **Build time:** 39 s, with 4 vCPUs and 4 GB.
+- **Tools:**
+  - git 2.43, ripgrep 14.1, fd 9.0, jq 1.7, yq, Universal Ctags, tmux;
+  - Python 3.12.3 with uv 0.13.10, Node 22.23.5 with npm 10.9 and corepack;
+  - cmake 3.28, gcc 13.3, sqlite3 3.45, DuckDB 2.0.1, pdftotext 24.02, ast-grep 0.51;
+  - numpy, pandas 2.1.4, matplotlib, openpyxl, python-docx, pypdf, pillow, beautifulsoup4, lxml and pyyaml, from Ubuntu's packages.
+- **Startup:** a new sandbox cloned it and booted in 0.35 s.
+- **Size:** 1.4 GB used inside the disk, against the plan's 1 GB target.
+  - Python packages take 351 MB, shared libraries 235 MB, and Node, DuckDB, uv and ast-grep 221 MB.
+  - The disk file takes 1.85 GB on the Mac, because blocks freed by the cleanup step stay allocated. That's the "disk files don't shrink" item.
+  - It's stored once per Mac however many accounts clone it, so the size matters for building or downloading the image, not per account.
+- **DuckDB's download:** 2.0 renamed its CLI download, from `duckdb_cli-linux-arm64.zip` to `duckdb-cli-linux-arm64.tar.gz`. The first build stopped there, at the checksum step.
+
 ## Not done yet
 
 - A Developer ID-signed app, and a run on macOS 26 (only 27.2.1 is tested).
