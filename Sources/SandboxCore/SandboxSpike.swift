@@ -257,14 +257,11 @@ struct Setup: AsyncParsableCommand {
         let host = options.host
         let clock = ContinuousClock()
         let start = clock.now
-        let (_, image, snapshots) = try await host.prepare()
-        let snapshot = try await snapshots.get(image)
+        let (_, image, base) = try await host.prepare()
         print("ready in \(String(format: "%.2f", (clock.now - start).seconds)) s")
         print("kernel:   \(host.kernelPath.path)")
         print("image:    \(image.reference) \(image.digest)")
-        if let snapshot {
-            print("snapshot: \(snapshot.path)")
-        }
+        print("base:     \(base.path)")
     }
 }
 

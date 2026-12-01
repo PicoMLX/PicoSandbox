@@ -9,9 +9,9 @@ import Synchronization
 /// Layout under `root`:
 /// - `kernels/kata-<version>/vmlinux-*`: from `scripts/fetch-kernel.sh`.
 /// - `store/`: Containerization's image store, including `initfs.ext4` (vminitd).
-/// - `store/snapshots/`: each base image unpacked once, as ext4.
+/// - `store/bases/<digest>.ext4`: each base image unpacked once, as journaled ext4.
 /// - `accounts/<account>/disk.ext4`: the account's one writable disk, an APFS
-///   clone of the base snapshot made on first use.
+///   clone of the base disk made on first use, so it inherits the journal.
 struct SandboxHost {
     static let initImage = "ghcr.io/apple/containerization/vminit:0.57.0"
     static let defaultBaseImage = "docker.io/library/ubuntu:24.04"
@@ -27,7 +27,7 @@ struct SandboxHost {
     var network = false
 
     var store: URL { root.appending(path: "store") }
-    var snapshotsDirectory: URL { store.appending(path: "snapshots") }
+    var basesDirectory: URL { store.appending(path: "bases") }
 
     var kernelPath: URL {
         root.appending(path: "kernels/kata-\(Self.kernelVersion)")
@@ -40,29 +40,55 @@ struct SandboxHost {
 
     /// The unpacked base image, which `reset` restores from.
     func baseSnapshot() async throws -> URL {
-        let (_, image, snapshots) = try await prepare()
-        guard let snapshot = try await snapshots.get(image) else {
-            throw SpikeError("the base image has no snapshot")
-        }
-        return snapshot
+        try await prepare().base
     }
 
-    /// Pulls the init and base images if needed and unpacks the base once.
-    func prepare() async throws -> (manager: ContainerManager, image: Containerization.Image, snapshots: SnapshotManager) {
+    /// Pulls the init and base images if needed, and unpacks the base once as a journaled disk.
+    func prepare() async throws -> (manager: ContainerManager, image: Containerization.Image, base: URL) {
         guard FileManager.default.fileExists(atPath: kernelPath.path) else {
             throw SpikeError("No kernel at \(kernelPath.path). Run scripts/fetch-kernel.sh first.")
         }
-        let snapshots = try SnapshotManager(path: snapshotsDirectory)
         let manager = try await ContainerManager(
             kernel: Kernel(path: kernelPath, platform: .linuxArm),
             initfsReference: Self.initImage,
             root: store,
-            network: nil,
-            snapshots: snapshots
+            network: nil
         )
         let image = try await manager.imageStore.get(reference: baseImage, pull: true)
-        _ = try await snapshots.unpack(image)
-        return (manager, image, snapshots)
+        return (manager, image, try await journaledBase(for: image))
+    }
+
+    /// The base image as ext4 with a JBD2 journal, so a crash while a sandbox writes leaves a
+    /// disk the kernel repairs from the journal at the next mount. Containerization's
+    /// `SnapshotManager` makes unjournaled snapshots, so the base is unpacked here instead.
+    /// It's a sparse file: the capacity costs disk space only as the sandbox fills it.
+    private func journaledBase(for image: Containerization.Image) async throws -> URL {
+        let name = image.digest.replacingOccurrences(of: ":", with: "-")
+        let base = basesDirectory.appending(path: "\(name).ext4")
+        if FileManager.default.fileExists(atPath: base.path) { return base }
+        try FileManager.default.createDirectory(at: basesDirectory, withIntermediateDirectories: true)
+        // Unpack under a temporary name, then rename, so a partial disk is never used.
+        let partial = basesDirectory.appending(path: ".\(name).\(UUID().uuidString).tmp")
+        do {
+            let unpacker = EXT4Unpacker(capacityInBytes: 64.gib(), journal: .default)
+            _ = try await unpacker.unpack(image, for: .current, at: partial)
+            guard rename(partial.path, base.path) == 0 else {
+                throw SpikeError("can't move the base disk into place: \(errno)")
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: partial)
+            throw error
+        }
+        log("unpacked \(image.reference) as a journaled base disk")
+        return base
+    }
+
+    /// A new account disk: an APFS clone of the base, which shares its blocks until written.
+    static func cloneBase(_ base: URL, to disk: URL) throws {
+        try FileManager.default.createDirectory(at: disk.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard clonefile(base.path, disk.path, 0) == 0 else {
+            throw SpikeError("can't clone the base disk: \(String(cString: strerror(errno)))")
+        }
     }
 
     /// Boots the account's sandbox, runs `command` with a time limit, and stops
@@ -74,13 +100,13 @@ struct SandboxHost {
         let lock = try accountDisk.lock()
         defer { try? lock.close() }
         let recovered = try accountDisk.recover()
-        var (manager, image, snapshots) = try await prepare()
+        var (manager, image, base) = try await prepare()
         let prepared = clock.now
 
         let disk = accountDisk.disk
         var createdDisk = false
         if !FileManager.default.fileExists(atPath: disk.path) {
-            _ = try await snapshots.clone(image, to: disk)
+            try Self.cloneBase(base, to: disk)
             createdDisk = true
         }
         let cloned = clock.now

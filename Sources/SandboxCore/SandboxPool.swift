@@ -19,7 +19,8 @@ actor SandboxPool {
 
     private var manager: ContainerManager
     private let image: Containerization.Image
-    private let snapshots: SnapshotManager
+    /// The journaled base disk that new and reset sandboxes clone.
+    private let base: URL
 
     private struct Running {
         let container: LinuxContainer
@@ -33,13 +34,13 @@ actor SandboxPool {
     private var waiting: [String: [CheckedContinuation<Void, Never>]] = [:]
 
     init(host: SandboxHost, idleTimeout: Duration, maxRunning: Int) async throws {
-        let (manager, image, snapshots) = try await host.prepare()
+        let (manager, image, base) = try await host.prepare()
         self.host = host
         self.idleTimeout = idleTimeout
         self.maxRunning = maxRunning
         self.manager = manager
         self.image = image
-        self.snapshots = snapshots
+        self.base = base
     }
 
     // MARK: Operations
@@ -83,8 +84,7 @@ actor SandboxPool {
     }
 
     func baseSnapshot() async throws -> URL {
-        guard let snapshot = try await snapshots.get(image) else { throw SpikeError("the base image has no snapshot") }
-        return snapshot
+        base
     }
 
     // MARK: Lifecycle
@@ -121,7 +121,7 @@ actor SandboxPool {
         do {
             if let recovered = try disk.recover() { log("[\(account.name)] \(recovered)") }
             if !FileManager.default.fileExists(atPath: disk.disk.path) {
-                _ = try await snapshots.clone(image, to: disk.disk)
+                try SandboxHost.cloneBase(base, to: disk.disk)
                 log("[\(account.name)] new disk")
             }
             let start = ContinuousClock.now

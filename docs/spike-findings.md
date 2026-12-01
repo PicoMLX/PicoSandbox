@@ -82,14 +82,16 @@ Started 2026-11-30. These are results from the command-line spike (`sandbox-spik
 
 ## Findings that change the plan
 
-1. **Containerization already does the base-plus-clone part.**
+1. **Containerization already does most of the base-plus-clone part.**
    - Its `SnapshotManager` unpacks an image once into an ext4 file and gives each container an APFS clone of it.
-   - Account disks use it directly, and our own code only handles checkpoints and the restore journal.
+   - It makes those snapshots without a journal, so since the journal fix (finding 3) the spike unpacks the base itself with `EXT4Unpacker` and clones it with `clonefile`. Our own code also handles checkpoints and the restore journal.
 2. **Pause and resume exist only on the VM.** `LinuxContainer` 0.57.0 has no pause or resume, so they go through `withVirtualMachineInstance`, outside the container's own state.
-3. **The ext4 disks have no journal.**
-   - The guest logs "mounted filesystem … r/w without journal".
-   - A crash while a sandbox writes can leave its disk inconsistent, and nothing checks it at boot.
-   - Needs a fix before the private preview: add a journal, or check the disk before boot.
+3. **The ext4 disks had no journal. Fixed on 2026-11-30.**
+   - **The problem:** the guest logged "mounted filesystem … r/w without journal", so a crash while a sandbox wrote could leave its disk inconsistent, and nothing checked it at boot.
+   - **The fix:** Containerization's `SnapshotManager` can't make a journaled disk, but its `EXT4Unpacker` can (`journal: .default`). So the base image is now unpacked once into `store/bases/<digest>.ext4` with a JBD2 journal, and every account disk is an APFS clone of it.
+   - **Capacity:** each account disk can hold 64 GiB, down from `SnapshotManager`'s 512 GiB. That gives a 128 MiB journal, written only as it's used; at over 128 GiB it would be 1 GiB. The base takes 110 MB on disk.
+   - **Proof (`scripts/crash-test.sh`):** a clean boot logged "with ordered data mode". A sandbox then wrote continuously, and its host process was SIGKILLed after 6 s, with no unmount or sync and no VM process left behind. The next boot logged "EXT4-fs (vdb): recovery complete", the earlier marker and all 552 entries written during the crash run were intact, and a new write worked.
+   - **Older disks:** disks made before this change have no journal. Resetting a sandbox gives it a journaled disk.
 4. **Saving to disk needs a Containerization change.**
    - Virtualization's save and restore work, but Containerization keeps its agent connection across the restore.
    - Its source already notes this as an open question ("vended vsock connections for pause and resume").

@@ -34,8 +34,7 @@ struct Benchmark {
     }
 
     func run() async throws -> Report {
-        let (manager, image, snapshots) = try await host.prepare()
-        guard let base = try await snapshots.get(image) else { throw SpikeError("no base snapshot") }
+        let (manager, image, base) = try await host.prepare()
         let folder = host.root.appending(path: "bench")
         try? FileManager.default.removeItem(at: folder)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)

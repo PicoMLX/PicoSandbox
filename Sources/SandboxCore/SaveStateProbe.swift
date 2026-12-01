@@ -12,12 +12,12 @@ import Virtualization
 /// reflection. Spike-only: real code would need an upstream API or a fork.
 enum SaveStateProbe {
     static func run(host: SandboxHost, account: Account) async throws {
-        var (manager, image, snapshots) = try await host.prepare()
+        var (manager, image, base) = try await host.prepare()
         let accountDisk = host.accountDisk(account)
         let lock = try accountDisk.lock()
         defer { try? lock.close() }
         if !FileManager.default.fileExists(atPath: accountDisk.disk.path) {
-            _ = try await snapshots.clone(image, to: accountDisk.disk)
+            try SandboxHost.cloneBase(base, to: accountDisk.disk)
         }
 
         let id = "pico-\(account.name)"
