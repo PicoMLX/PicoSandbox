@@ -320,8 +320,22 @@ Started 2026-11-30. These are results from the command-line spike (`sandbox-spik
 - **Through the app:** `scripts/mcp-smoke.py` now reads the app's own record from the app group and checks that commands see the tools disk: 11 of 11 pass.
 - **A catch:** the Manim environment uses the base's Python and its Cairo and Pango libraries. A sandbox cloned from an older base gets the tools disk on its next boot, but Manim fails there until a reset gives it the current base. The other toolchains need only the C library and gcc.
 
+## Idle wakeups (2026-11-30)
+
+A menu-bar app that runs all day should do nothing while idle. `scripts/wakeups.py` counts a process's wakeups without root (`top`'s IDLEW column reads 0 without it).
+
+| The app with no sandboxes running | Wakeups in 30 s | Per second |
+|---|---|---|
+| Before: one loop checked for idle sandboxes every 2 s | 45 | 1.5 |
+| After: each running sandbox has its own idle timer | 33 | 1.1 |
+
+- Each sandbox's timer restarts after every operation, and stopping the sandbox cancels it. With no sandboxes running, the pool sets no timers.
+- An idle sandbox still shuts down on time: 60.0 s after its last command, with the app's 60 s timeout.
+- **What's left is Hummingbird's.** Every Hummingbird server runs a `DateCache` service that refreshes the HTTP `Date` header once a second (`AsyncTimerSequence(interval: .seconds(1))`). `ApplicationProtocol.run()` always starts it, so there's no option to turn it off. PicoXcodeBridge uses Hummingbird and measured 1.2 wakeups a second.
+
 ## Not done yet
 
+- Hummingbird's once-a-second date timer, the last regular wakeup at idle: a change upstream, or serving through HummingbirdCore's `Server` directly.
 - A Developer ID-signed app, and a run on macOS 26 (only 27.2.1 is tested).
 - The benchmark with a Pico model loaded and generating, and the build benchmark, which needs the `node:22-bookworm` image (381 MB, not downloaded yet).
 - The `container run` baseline, which needs Apple's `container` CLI installed.
@@ -329,4 +343,3 @@ Started 2026-11-30. These are results from the command-line spike (`sandbox-spik
 - Disk files don't shrink, and there's no disk budget per account.
 - Blocking the router's public IPv4 address.
 - Letting admins add their own tools to the tools disk.
-- PicoCore's sandbox instructions still name only git, Python, Node, gcc and cmake.

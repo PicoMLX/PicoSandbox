@@ -47,7 +47,6 @@ public enum SandboxService {
         let token = newToken()
         let pool = try await SandboxPool(host: host, idleTimeout: .seconds(idleSeconds), maxRunning: maxRunning)
         let server = SandboxServer(port: port, token: token, pool: pool)
-        let reaper = Task { await pool.reapIdle() }
         let served: Result<Void, Error>
         do {
             try await server.run { port in
@@ -58,10 +57,7 @@ public enum SandboxService {
         } catch {
             served = .failure(error)
         }
-        // Stop the reaper first, so it starts no shutdowns of its own while the pool stops
-        // everything, and wait for any it has under way.
-        reaper.cancel()
-        await reaper.value
+        // Cancels the idle timers, stops every VM, and waits for shutdowns already under way.
         await pool.shutDownAll()
         try served.get()
     }
