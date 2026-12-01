@@ -133,6 +133,7 @@ actor SandboxPool {
         let disk = host.accountDisk(account)
         let lock = try disk.tryLock()
         var proxy: EgressProxy?
+        var container: LinuxContainer?
         do {
             if let recovered = try disk.recover() { log("[\(account.name)] \(recovered)") }
             if !FileManager.default.fileExists(atPath: disk.disk.path) {
@@ -143,18 +144,22 @@ actor SandboxPool {
             if host.network { proxy = try await EgressProxy.start(account: account.name, policy: host.networkPolicy) }
             // Without networking, create doesn't change the manager, so a copy is fine.
             var manager = self.manager
-            let container = try await host.makeContainer(
+            let booting = try await host.makeContainer(
                 account: account, disk: disk.disk, manager: &manager, image: image, proxy: proxy)
-            try await container.create()
-            try await container.start()
-            if proxy != nil { try await EgressProxy.startGuestForwarder(in: container) }
+            container = booting
+            try await booting.create()
+            try await booting.start()
+            if proxy != nil { try await EgressProxy.startGuestForwarder(in: booting) }
             let entry = Running(
-                container: container, lock: lock, proxy: proxy,
-                environment: await host.commandEnvironment(in: container), lastUsed: .now)
+                container: booting, lock: lock, proxy: proxy,
+                environment: await host.commandEnvironment(in: booting), lastUsed: .now)
             running[account.name] = entry
             log("[\(account.name)] booted in \(ContinuousClock.now - start)\(proxy == nil ? "" : " with the filtered network")")
             return entry
         } catch {
+            // A VM that got partway up isn't in `running`, so nothing else would stop it. Stop
+            // it before giving up the lock, so a checkpoint or restore finds the disk unmounted.
+            if let container { try? await container.stop() }
             proxy?.stop()
             try? lock.close()
             throw error

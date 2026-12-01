@@ -5,7 +5,7 @@ discovery.json that `sandbox-spike serve` writes, then checks:
 - a wrong token is refused;
 - a tool call without an account in _meta is rejected;
 - two accounts each get their own sandbox: alice's file isn't visible to bob;
-- the run tool reports exit codes and time limits;
+- the run tool reports exit codes and time limits, and leaves nothing running past them;
 - commands see the tools disk, when one is built;
 - first commands from three new accounts at once never run more than the app's two VMs.
 
@@ -101,6 +101,11 @@ text = call("run", {"command": "sleep 30 & sleep 30; echo never", "timeout_secon
 check("run stops at its time limit", "[timed out after 2 s]" in text and "never" not in text, repr(text))
 text = call("run", {"command": "ps -eo args | grep -c '^sleep 30' || true"}, "smoke-bob")["result"]["content"][0]["text"]
 check("the time limit also killed the background child", text.startswith("0"), repr(text))
+# timeout(1) sends KILL only while the command's shell lives; a worker that ignores TERM
+# outlived it until run killed the rest of the group itself.
+text = call("run", {"command": "sh -c 'trap \"\" TERM; sleep 61' & wait", "timeout_seconds": 2}, "smoke-bob")["result"]["content"][0]["text"]
+text = call("run", {"command": "ps -eo args | grep -c '^sleep 61' || true"}, "smoke-bob")["result"]["content"][0]["text"]
+check("the time limit killed a worker that ignores TERM", text.startswith("0"), repr(text))
 
 tools = os.path.expanduser("~/Library/Application Support/PicoSandbox/store/tools/opt-tools.ext4")
 if os.path.exists(tools):

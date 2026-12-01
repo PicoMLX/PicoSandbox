@@ -56,11 +56,9 @@ enum SandboxTools {
             let command = try string("command", in: arguments)
             let timeout = min(max(arguments["timeout_seconds"]?.intValue ?? 60, 1), 600)
             let cwd = arguments["cwd"]?.stringValue ?? "/root"
-            // timeout(1) runs the command in its own process group and kills
-            // the whole group, so children don't outlive the time limit.
             let result = try await pool.run(
                 account,
-                arguments: ["timeout", "-k", "5", String(timeout), "/bin/sh", "-c", command],
+                arguments: ["/bin/sh", "-c", runSupervisor, "pico-run", String(timeout), command],
                 workingDirectory: cwd,
                 timeoutSeconds: Int64(timeout + 15))
             var text = capped(result.stdout)
@@ -129,6 +127,17 @@ enum SandboxTools {
         guard path.hasPrefix("/") else { throw MCPError.invalidParams("path must be absolute, such as /root/notes.txt.") }
         return path
     }
+
+    /// Runs command `$2` with /bin/sh, limited to `$1` seconds. timeout(1) puts the command in
+    /// its own process group and sends the group TERM at the limit, but it sends KILL only while
+    /// the command's shell is still running: a worker that ignores TERM outlives a shell that
+    /// died. So once the limit is hit, whatever is left of the group is killed here.
+    static let runSupervisor = """
+        timeout -k 5 "$1" /bin/sh -c "$2" & group=$!
+        wait "$group"; status=$?
+        if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then kill -9 -"$group" 2>/dev/null; fi
+        exit "$status"
+        """
 
     /// The lines `read_file` returns: from `offset` (1-based), at most `limit` of them (2,000 by
     /// default, 10,000 at most). The last line stops at `Int.max` rather than overflowing, which
