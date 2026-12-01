@@ -6,7 +6,8 @@ discovery.json that `sandbox-spike serve` writes, then checks:
 - a tool call without an account in _meta is rejected;
 - two accounts each get their own sandbox: alice's file isn't visible to bob;
 - the run tool reports exit codes and time limits;
-- commands see the tools disk, when one is built.
+- commands see the tools disk, when one is built;
+- first commands from three new accounts at once never run more than the app's two VMs.
 
 Usage: python3 -I scripts/mcp-smoke.py [path/to/discovery.json]
 """
@@ -14,6 +15,8 @@ import json
 import os
 import plistlib
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -104,6 +107,32 @@ if os.path.exists(tools):
     text = call("run", {"command": "go version && cargo --version && java -version 2>&1 | head -1 && manim --version"},
                 "smoke-alice")["result"]["content"][0]["text"]
     check("commands see the tools disk", "go version" in text and "Manim" in text and text.endswith("[exit 0]"), repr(text))
+
+# Each account boots on its first command. Boots suspend, so without a reserved slot all three
+# would pass the limit check before any of them counted as running. The app allows two VMs.
+MAX_RUNNING = 2
+burst = [f"smoke-burst-{index}-{int(time.time())}" for index in range(3)]
+outcomes = {}
+
+
+def first_command(user):
+    _, own, _ = post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "burst", "version": "1"}}})
+    post({"jsonrpc": "2.0", "method": "notifications/initialized"}, own)
+    _, _, body = post({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+        "name": "run", "arguments": {"command": "sleep 3; echo up"}, "_meta": {"pico.ai/user": user}}}, own)
+    outcomes[user] = body["result"]
+
+
+threads = [threading.Thread(target=first_command, args=(user,)) for user in burst]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+booted = [user for user, result in outcomes.items() if not result["isError"]]
+refused = [result["content"][0]["text"] for result in outcomes.values() if result["isError"]]
+check(f"three first commands at once boot at most {MAX_RUNNING} VMs",
+      len(booted) <= MAX_RUNNING and all("busy" in text for text in refused), (booted, refused))
 
 print(f"failures: {failures}")
 sys.exit(failures)

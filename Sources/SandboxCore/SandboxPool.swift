@@ -8,8 +8,8 @@ import Foundation
 /// - A sandbox boots on its account's first command and shuts down after
 ///   `idleTimeout` without one. The benchmarks put a cold boot at about 0.3 s
 ///   and show that only shutdown gives memory back, so idle sandboxes stop soon.
-/// - At most `maxRunning` VMs run at once. A new one shuts down the least
-///   recently used idle one; when all are busy, the call fails.
+/// - At most `maxRunning` VMs run or boot at once. A new one shuts down the
+///   least recently used idle one; when all are busy or booting, the call fails.
 /// - While a VM runs, the server holds its account's lock, so the command-line
 ///   tool can't restore or reset the disk underneath it.
 actor SandboxPool {
@@ -30,6 +30,13 @@ actor SandboxPool {
     }
 
     private var running: [String: Running] = [:]
+    /// Accounts whose VM is booting. A boot suspends before its VM is in `running`, so these
+    /// count toward `maxRunning`; otherwise first commands from several accounts at once
+    /// would all pass the check and boot.
+    private var starting: Set<String> = []
+    /// Shutdowns in progress, wherever they started (the reaper, making room, a checkpoint),
+    /// so `shutDownAll` can wait for every VM to stop.
+    private var stopping: [String: Task<Void, Never>] = [:]
     private var busy: Set<String> = []
     private var waiting: [String: [CheckedContinuation<Void, Never>]] = [:]
 
@@ -104,8 +111,10 @@ actor SandboxPool {
         }
     }
 
+    /// Stops every running VM, and waits for shutdowns that other callers started.
     func shutDownAll() async {
-        for name in running.keys { await shutDown(name) }
+        for name in Array(running.keys) { await shutDown(name) }
+        for stop in Array(stopping.values) { await stop.value }
     }
 
     private func container(for account: Account) async throws -> LinuxContainer {
@@ -114,7 +123,8 @@ actor SandboxPool {
             running[account.name] = entry
             return entry.container
         }
-        try await makeRoom()
+        try await reserveSlot(for: account.name)
+        defer { starting.remove(account.name) }
         let disk = host.accountDisk(account)
         let lock = try disk.tryLock()
         var proxy: EgressProxy?
@@ -143,8 +153,11 @@ actor SandboxPool {
         }
     }
 
-    private func makeRoom() async throws {
-        while running.count >= maxRunning {
+    /// Makes room for one more VM and counts `name` as booting. The last check and the
+    /// reservation happen without a suspension between them, so concurrent boots can't
+    /// both take the last slot.
+    private func reserveSlot(for name: String) async throws {
+        while running.count + starting.count >= maxRunning {
             guard let victim = running.filter({ !busy.contains($0.key) }).min(by: { $0.value.lastUsed < $1.value.lastUsed }) else {
                 throw SpikeError("All \(maxRunning) sandboxes are busy. Try again in a moment.")
             }
@@ -154,17 +167,27 @@ actor SandboxPool {
             release(name)
             log("[\(name)] shut down to make room")
         }
+        starting.insert(name)
     }
 
     private func shutDown(_ name: String) async {
-        guard let entry = running.removeValue(forKey: name) else { return }
-        do {
-            try await entry.container.stop()
-        } catch {
-            log("[\(name)] stop failed: \(error)")
+        guard let entry = running.removeValue(forKey: name) else {
+            // Someone else is stopping it; wait for them.
+            await stopping[name]?.value
+            return
         }
-        entry.proxy?.stop()
-        try? entry.lock.close()
+        let stop = Task {
+            do {
+                try await entry.container.stop()
+            } catch {
+                log("[\(name)] stop failed: \(error)")
+            }
+            entry.proxy?.stop()
+            try? entry.lock.close()
+        }
+        stopping[name] = stop
+        await stop.value
+        if stopping[name] == stop { stopping[name] = nil }
     }
 
     // MARK: One operation per account at a time

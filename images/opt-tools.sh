@@ -2,8 +2,8 @@
 # The shared tools disk for Pico Sandbox: self-contained toolchains under /opt/tools, which every
 # sandbox mounts read-only. Run by `sandbox-spike build-tools --script images/opt-tools.sh`, as
 # root, in a copy of the tools base with an empty disk at /opt/tools and the network open.
-# Downloads are checked against a published SHA-256 before they're used. The script prints
-# `PICO_ENV KEY=VALUE` lines; sandboxes run commands with those variables.
+# Downloads are checked against a published SHA-256 before they're used. The script writes
+# `KEY=VALUE` lines to /opt/tools/environment; sandboxes run commands with those variables.
 #
 # System libraries (ffmpeg, ImageMagick, Cairo, Pango) are in the base, from images/tools.sh:
 # apt installs into /usr and can't install here.
@@ -90,12 +90,15 @@ rm -rf /tmp/uv-cache
 step "environment"
 path="/root/.local/bin:/root/.cargo/bin:/root/go/bin:$T/bin:$T/go/bin:$T/rust/bin:$T/java/bin:$texbin"
 path="$path:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-echo "PICO_ENV PATH=$path"
-echo "PICO_ENV JAVA_HOME=$T/java"
-echo "PICO_ENV CARGO_HOME=/root/.cargo"
-echo "PICO_ENV GOPATH=/root/go"
+cat > "$T/environment" <<EOF
+PATH=$path
+JAVA_HOME=$T/java
+CARGO_HOME=/root/.cargo
+GOPATH=/root/go
 # TeX keeps its font and format caches here instead of in the read-only tree.
-echo "PICO_ENV TEXMFVAR=/root/.cache/texmf-var"
+TEXMFVAR=/root/.cache/texmf-var
+EOF
+cat "$T/environment"
 
 step "versions"
 export PATH="$path"

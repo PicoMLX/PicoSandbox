@@ -62,7 +62,7 @@ struct BuildTools: AsyncParsableCommand {
     )
 
     @OptionGroup var options: HostOptions
-    @Option(help: "The script to run as root with /opt/tools writable, such as images/opt-tools.sh.")
+    @Option(help: "The script to run as root with /opt/tools writable, such as images/opt-tools.sh. It must write the variables sandboxes need to /opt/tools/environment.")
     var script: String
     @Option(help: "The disk's capacity in GiB; it's sparse, so unused space costs nothing.")
     var capacity: UInt64 = 32

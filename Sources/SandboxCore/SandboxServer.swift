@@ -40,21 +40,30 @@ public enum SandboxService {
         host: SandboxHost, port: Int, idleSeconds: Int, maxRunning: Int,
         onListening: @escaping @Sendable (_ port: Int, _ token: String) async -> Void
     ) async throws {
+        // The Host check compares against this port, so it has to be the one the server gets.
+        guard (1...65_535).contains(port) else {
+            throw SpikeError("Use a fixed port from 1 to 65535; Pico finds it in the discovery record.")
+        }
         let token = newToken()
         let pool = try await SandboxPool(host: host, idleTimeout: .seconds(idleSeconds), maxRunning: maxRunning)
         let server = SandboxServer(port: port, token: token, pool: pool)
         let reaper = Task { await pool.reapIdle() }
-        defer { reaper.cancel() }
+        let served: Result<Void, Error>
         do {
             try await server.run { port in
                 log("serving http://127.0.0.1:\(port)/mcp")
                 await onListening(port, token)
             }
+            served = .success(())
         } catch {
-            await pool.shutDownAll()
-            throw error
+            served = .failure(error)
         }
+        // Stop the reaper first, so it starts no shutdowns of its own while the pool stops
+        // everything, and wait for any it has under way.
+        reaper.cancel()
+        await reaper.value
         await pool.shutDownAll()
+        try served.get()
     }
 
     /// A new bearer token for each launch, never stored. Pico re-reads the published token

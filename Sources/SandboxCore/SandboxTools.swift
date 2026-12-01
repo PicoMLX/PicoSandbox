@@ -82,15 +82,14 @@ enum SandboxTools {
 
         case "read_file":
             let path = try absolutePath(arguments)
-            let offset = max(arguments["offset"]?.intValue ?? 1, 1)
-            let limit = min(max(arguments["limit"]?.intValue ?? 2000, 1), 10_000)
+            let lines = lineRange(offset: arguments["offset"]?.intValue, limit: arguments["limit"]?.intValue)
             let result = try await pool.run(
                 account,
-                arguments: ["sed", "-n", "\(offset),\(offset + limit - 1)p", "--", path],
+                arguments: ["sed", "-n", "\(lines.lowerBound),\(lines.upperBound)p", "--", path],
                 workingDirectory: "/root",
                 timeoutSeconds: 30)
             guard result.exitCode == 0 else { throw SpikeError(result.stderr.isEmpty ? "Can't read \(path)." : result.stderr) }
-            return result.stdout.isEmpty ? "(no lines from \(offset))" : capped(result.stdout)
+            return result.stdout.isEmpty ? "(no lines from \(lines.lowerBound))" : capped(result.stdout)
 
         case "list_checkpoints":
             let checkpoints = try await pool.checkpoints(account)
@@ -129,6 +128,16 @@ enum SandboxTools {
         let path = try string("path", in: arguments)
         guard path.hasPrefix("/") else { throw MCPError.invalidParams("path must be absolute, such as /root/notes.txt.") }
         return path
+    }
+
+    /// The lines `read_file` returns: from `offset` (1-based), at most `limit` of them (2,000 by
+    /// default, 10,000 at most). The last line stops at `Int.max` rather than overflowing, which
+    /// would crash the app and every account's sandbox with it.
+    static func lineRange(offset: Int?, limit: Int?) -> ClosedRange<Int> {
+        let first = max(offset ?? 1, 1)
+        let count = min(max(limit ?? 2000, 1), 10_000)
+        let (last, overflow) = first.addingReportingOverflow(count - 1)
+        return first...(overflow ? Int.max : last)
     }
 
     private static func capped(_ text: String) -> String {

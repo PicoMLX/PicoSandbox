@@ -89,7 +89,7 @@ struct SandboxHost {
             // A base is built without the tools disk, so nothing in it depends on /opt/tools.
             result = try await host.runBuildScript(
                 name: name, rootDisk: building, mounts: [], script: script, timeoutSeconds: timeoutSeconds,
-                log: basesDirectory.appending(path: "\(name).log"))
+                log: basesDirectory.appending(path: "\(name).log")).result
         } catch {
             try? FileManager.default.removeItem(at: building)
             throw error
@@ -111,7 +111,7 @@ struct SandboxHost {
     var toolsDisk: URL { toolsDirectory.appending(path: "opt-tools.ext4") }
     private var toolsEnvironmentFile: URL { toolsDirectory.appending(path: "opt-tools.env") }
 
-    /// The variables the tools disk's build script published (`PICO_ENV KEY=VALUE`), such as
+    /// The variables the tools disk's build script wrote to `/opt/tools/environment`, such as
     /// PATH and JAVA_HOME. Empty without a tools disk.
     var toolsEnvironment: [String] {
         guard FileManager.default.fileExists(atPath: toolsDisk.path),
@@ -124,9 +124,13 @@ struct SandboxHost {
         (network ? EgressProxy.guestEnvironment : []) + toolsEnvironment
     }
 
+    /// Where the build script puts the variables sandboxes need, one `KEY=VALUE` per line. It's
+    /// read back as a file, not from the script's output, which keeps only its first megabyte.
+    static let toolsEnvironmentPath = "/opt/tools/environment"
+
     /// Builds the tools disk: a builder sandbox (a copy of the current base) mounts a new, empty
-    /// disk writable at /opt/tools and runs `script` as root with the network. The script prints
-    /// `PICO_ENV KEY=VALUE` lines for the variables sandboxes need.
+    /// disk writable at /opt/tools and runs `script` as root with the network. The script writes
+    /// the variables sandboxes need to `toolsEnvironmentPath`; the build fails without it.
     func buildToolsDisk(script: URL, capacity: UInt64, timeoutSeconds: Int64) async throws -> (disk: URL, result: ExecResult, seconds: Double) {
         let clock = ContinuousClock()
         let start = clock.now
@@ -142,18 +146,22 @@ struct SandboxHost {
         try formatter.close()
 
         let result: ExecResult
+        let environment: [String]
         do {
-            result = try await runBuildScript(
+            let build = try await runBuildScript(
                 name: "opt-tools", rootDisk: builderRoot,
                 mounts: [.block(format: "ext4", source: building.path, destination: "/opt/tools", options: [])],
-                script: script, timeoutSeconds: timeoutSeconds, log: toolsDirectory.appending(path: "opt-tools.log"))
+                script: script, timeoutSeconds: timeoutSeconds, log: toolsDirectory.appending(path: "opt-tools.log"),
+                readBack: Self.toolsEnvironmentPath)
+            guard let text = build.readBack else {
+                throw SpikeError("The script didn't write \(Self.toolsEnvironmentPath), so sandboxes couldn't find the tools.")
+            }
+            result = build.result
+            environment = try Self.environmentLines(text)
         } catch {
             try? FileManager.default.removeItem(at: building)
             throw error
         }
-        let environment = result.stdout.split(separator: "\n")
-            .filter { $0.hasPrefix("PICO_ENV ") }
-            .map { String($0.dropFirst("PICO_ENV ".count)) }
         try environment.joined(separator: "\n").write(to: toolsEnvironmentFile, atomically: true, encoding: .utf8)
         guard rename(building.path, toolsDisk.path) == 0 else {
             throw SpikeError("can't move the tools disk into place: \(errno)")
@@ -161,12 +169,29 @@ struct SandboxHost {
         return (toolsDisk, result, (clock.now - start).seconds)
     }
 
+    /// `KEY=VALUE` lines from an environment file. Blank lines and `#` comments are skipped;
+    /// anything else that isn't a variable fails the build instead of reaching sandboxes.
+    static func environmentLines(_ text: String) throws -> [String] {
+        try text.split(whereSeparator: \.isNewline).compactMap { line in
+            let line = line.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { return nil }
+            guard let equals = line.firstIndex(of: "="),
+                  let first = line.first, first == "_" || (first.isASCII && first.isLetter),
+                  line[..<equals].allSatisfy({ $0 == "_" || ($0.isASCII && ($0.isLetter || $0.isNumber)) }) else {
+                throw SpikeError("Not a KEY=VALUE line in \(toolsEnvironmentPath): \(line)")
+            }
+            return line
+        }
+    }
+
     /// Boots `rootDisk` with `mounts` and the network open to any public host (the script is
-    /// the admin's own), runs `script` as root, and shuts the VM down cleanly. Throws, after
-    /// writing the output to `log`, when the script fails.
+    /// the admin's own), runs `script` as root, reads `readBack` if given (nil when it's
+    /// missing), and shuts the VM down cleanly. Throws, after writing the output to `log`,
+    /// when the script fails.
     private func runBuildScript(
-        name: String, rootDisk: URL, mounts: [Containerization.Mount], script: URL, timeoutSeconds: Int64, log logFile: URL
-    ) async throws -> ExecResult {
+        name: String, rootDisk: URL, mounts: [Containerization.Mount], script: URL, timeoutSeconds: Int64, log logFile: URL,
+        readBack: String? = nil
+    ) async throws -> (result: ExecResult, readBack: String?) {
         var (manager, image, _) = try await prepare()
         let account = try Account("build-\(name)")
         let proxy = try await EgressProxy.start(account: account.name, policy: { NetworkPolicy(mode: .anyPublicHost, allowedHosts: []) })
@@ -174,6 +199,7 @@ struct SandboxHost {
         let container = try await makeContainer(
             account: account, disk: rootDisk, manager: &manager, image: image, proxy: proxy, mounts: mounts)
         let result: ExecResult
+        var readBackText: String?
         do {
             try await container.create()
             try await container.start()
@@ -182,6 +208,10 @@ struct SandboxHost {
             result = try await Self.exec(
                 ["/bin/sh", "/tmp/build.sh"], environment: EgressProxy.guestEnvironment,
                 in: container, timeoutSeconds: timeoutSeconds)
+            if let readBack, result.exitCode == 0, !result.timedOut {
+                let read = try await Self.exec(["cat", "--", readBack], in: container, timeoutSeconds: 30)
+                readBackText = read.exitCode == 0 ? read.stdout : nil
+            }
             _ = try await Self.exec("rm -f /tmp/build.sh; sync", in: container, timeoutSeconds: 30)
             try await container.stop()
         } catch {
@@ -193,7 +223,7 @@ struct SandboxHost {
         guard result.exitCode == 0, !result.timedOut else {
             throw SpikeError("The \(name) script failed (exit \(result.exitCode)); see \(logFile.path).")
         }
-        return result
+        return (result, readBackText)
     }
 
     /// The base image as ext4 with a JBD2 journal, so a crash while a sandbox writes leaves a

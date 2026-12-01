@@ -292,7 +292,7 @@ Started 2026-11-30. These are results from the command-line spike (`sandbox-spik
 
 **How it's built:**
 - `sandbox-spike build-tools --script images/opt-tools.sh` boots a copy of the current base, with a new, empty, sparse disk (32 GiB capacity) writable at `/opt/tools` and the network open, and runs the script as root.
-- The script prints `PICO_ENV KEY=VALUE` lines. They're saved next to the disk as `opt-tools.env`, and commands in every sandbox get them: PATH with the toolchains' `bin` directories, `JAVA_HOME`, `CARGO_HOME=/root/.cargo`, `GOPATH=/root/go` and `TEXMFVAR` under `/root/.cache`. Downloads, builds and caches go to the account's own disk, since `/opt/tools` is read-only.
+- The script writes `KEY=VALUE` lines to `/opt/tools/environment`, and the build fails without it. The file is read back after the script, not taken from its output, which keeps only the first megabyte. The lines are saved next to the disk as `opt-tools.env`, and commands in every sandbox get them: PATH with the toolchains' `bin` directories, `JAVA_HOME`, `CARGO_HOME=/root/.cargo`, `GOPATH=/root/go` and `TEXMFVAR` under `/root/.cache`. Downloads, builds and caches go to the account's own disk, since `/opt/tools` is read-only.
 - Each download is checked against a published SHA-256: go.dev's JSON, rustup's `.sha256` files, Adoptium's API, and GitHub's asset digests for pandoc and TinyTeX.
 - The environment has the last word on duplicate variables, because Linux's `getenv` returns the first match: later entries replace earlier ones in place. That has a unit test.
 
