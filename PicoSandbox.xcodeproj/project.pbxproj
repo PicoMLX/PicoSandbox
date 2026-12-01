@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		7A0C1D2E0000000000000030 /* PicoSandboxApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A0C1D2E0000000000000020 /* PicoSandboxApp.swift */; };
 		7A0C1D2E0000000000000031 /* SandboxCore in Frameworks */ = {isa = PBXBuildFile; productRef = 7A0C1D2E0000000000000081 /* SandboxCore */; };
+		7A0C1D2E0000000000000032 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 7A0C1D2E0000000000000024 /* AppIcon.icon */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -16,6 +17,7 @@
 		7A0C1D2E0000000000000021 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		7A0C1D2E0000000000000022 /* PicoSandbox.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = PicoSandbox.entitlements; sourceTree = "<group>"; };
 		7A0C1D2E0000000000000023 /* Pico Sandbox.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Pico Sandbox.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		7A0C1D2E0000000000000024 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIcon.icon; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -44,6 +46,7 @@
 				7A0C1D2E0000000000000020 /* PicoSandboxApp.swift */,
 				7A0C1D2E0000000000000021 /* Info.plist */,
 				7A0C1D2E0000000000000022 /* PicoSandbox.entitlements */,
+				7A0C1D2E0000000000000024 /* AppIcon.icon */,
 			);
 			path = App;
 			sourceTree = "<group>";
@@ -121,6 +124,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				7A0C1D2E0000000000000032 /* AppIcon.icon in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -263,6 +267,7 @@
 		7A0C1D2E0000000000000072 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = App/PicoSandbox.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
@@ -288,6 +293,7 @@
 		7A0C1D2E0000000000000073 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = App/PicoSandbox.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
