@@ -26,6 +26,8 @@ actor SandboxPool {
         let container: LinuxContainer
         let lock: FileHandle
         let proxy: EgressProxy?
+        /// Read at boot from the tools disk this VM mounted, and kept for its lifetime.
+        let environment: [String]
         var lastUsed: ContinuousClock.Instant
     }
 
@@ -35,7 +37,9 @@ actor SandboxPool {
     /// would all pass the check and boot.
     private var starting: Set<String> = []
     /// Shutdowns in progress, wherever they started (the reaper, making room, a checkpoint),
-    /// so `shutDownAll` can wait for every VM to stop.
+    /// so `shutDownAll` can wait for every VM to stop. A stopping VM still holds its memory,
+    /// so it counts toward `maxRunning` too. Each shutdown removes its own entry before it
+    /// finishes, so whoever awaits it sees the slot free.
     private var stopping: [String: Task<Void, Never>] = [:]
     private var busy: Set<String> = []
     private var waiting: [String: [CheckedContinuation<Void, Never>]] = [:]
@@ -54,17 +58,17 @@ actor SandboxPool {
 
     func run(_ account: Account, arguments: [String], workingDirectory: String, timeoutSeconds: Int64) async throws -> ExecResult {
         try await withAccount(account) {
-            let container = try await self.container(for: account)
+            let sandbox = try await self.sandbox(for: account)
             return try await SandboxHost.exec(
                 arguments, workingDirectory: workingDirectory,
-                environment: self.host.commandEnvironment,
-                in: container, timeoutSeconds: timeoutSeconds)
+                environment: sandbox.environment,
+                in: sandbox.container, timeoutSeconds: timeoutSeconds)
         }
     }
 
     func writeFile(_ account: Account, path: String, contents: Data) async throws {
         try await withAccount(account) {
-            let container = try await self.container(for: account)
+            let container = try await self.sandbox(for: account).container
             let staging = self.host.root.appending(path: "staging").appending(path: UUID().uuidString)
             try FileManager.default.createDirectory(at: staging.deletingLastPathComponent(), withIntermediateDirectories: true)
             try contents.write(to: staging)
@@ -117,11 +121,12 @@ actor SandboxPool {
         for stop in Array(stopping.values) { await stop.value }
     }
 
-    private func container(for account: Account) async throws -> LinuxContainer {
+    /// The account's running VM, booted if needed.
+    private func sandbox(for account: Account) async throws -> Running {
         if var entry = running[account.name] {
             entry.lastUsed = .now
             running[account.name] = entry
-            return entry.container
+            return entry
         }
         try await reserveSlot(for: account.name)
         defer { starting.remove(account.name) }
@@ -143,9 +148,12 @@ actor SandboxPool {
             try await container.create()
             try await container.start()
             if proxy != nil { try await EgressProxy.startGuestForwarder(in: container) }
-            running[account.name] = Running(container: container, lock: lock, proxy: proxy, lastUsed: .now)
+            let entry = Running(
+                container: container, lock: lock, proxy: proxy,
+                environment: await host.commandEnvironment(in: container), lastUsed: .now)
+            running[account.name] = entry
             log("[\(account.name)] booted in \(ContinuousClock.now - start)\(proxy == nil ? "" : " with the filtered network")")
-            return container
+            return entry
         } catch {
             proxy?.stop()
             try? lock.close()
@@ -153,19 +161,23 @@ actor SandboxPool {
         }
     }
 
-    /// Makes room for one more VM and counts `name` as booting. The last check and the
-    /// reservation happen without a suspension between them, so concurrent boots can't
-    /// both take the last slot.
+    /// Makes room for one more VM and counts `name` as booting. Running, booting and stopping
+    /// VMs all count. The last check and the reservation happen without a suspension between
+    /// them, so concurrent boots can't both take the last slot.
     private func reserveSlot(for name: String) async throws {
-        while running.count + starting.count >= maxRunning {
-            guard let victim = running.filter({ !busy.contains($0.key) }).min(by: { $0.value.lastUsed < $1.value.lastUsed }) else {
+        while running.count + starting.count + stopping.count >= maxRunning {
+            if let victim = running.filter({ !busy.contains($0.key) }).min(by: { $0.value.lastUsed < $1.value.lastUsed }) {
+                let victimName = victim.key
+                busy.insert(victimName)
+                await shutDown(victimName)
+                release(victimName)
+                log("[\(victimName)] shut down to make room")
+            } else if let stop = stopping.values.first {
+                // A VM is on its way down; its slot frees when it has stopped.
+                await stop.value
+            } else {
                 throw SpikeError("All \(maxRunning) sandboxes are busy. Try again in a moment.")
             }
-            let name = victim.key
-            busy.insert(name)
-            await shutDown(name)
-            release(name)
-            log("[\(name)] shut down to make room")
         }
         starting.insert(name)
     }
@@ -176,6 +188,8 @@ actor SandboxPool {
             await stopping[name]?.value
             return
         }
+        // Isolated to the pool, so it can't start before `stopping` holds it, and it gives
+        // the slot back before anyone awaiting it resumes.
         let stop = Task {
             do {
                 try await entry.container.stop()
@@ -184,10 +198,10 @@ actor SandboxPool {
             }
             entry.proxy?.stop()
             try? entry.lock.close()
+            self.stopping[name] = nil
         }
         stopping[name] = stop
         await stop.value
-        if stopping[name] == stop { stopping[name] = nil }
     }
 
     // MARK: One operation per account at a time

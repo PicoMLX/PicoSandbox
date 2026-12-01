@@ -109,28 +109,33 @@ struct SandboxHost {
     /// new one. It's optional; sandboxes run without it until it's built.
     var toolsDirectory: URL { store.appending(path: "tools") }
     var toolsDisk: URL { toolsDirectory.appending(path: "opt-tools.ext4") }
-    private var toolsEnvironmentFile: URL { toolsDirectory.appending(path: "opt-tools.env") }
 
-    /// The variables the tools disk's build script wrote to `/opt/tools/environment`, such as
-    /// PATH and JAVA_HOME. Empty without a tools disk.
-    var toolsEnvironment: [String] {
-        guard FileManager.default.fileExists(atPath: toolsDisk.path),
-              let text = try? String(contentsOf: toolsEnvironmentFile, encoding: .utf8) else { return [] }
-        return text.split(separator: "\n").map(String.init).filter { $0.contains("=") }
-    }
-
-    /// What commands in a sandbox get on top of the defaults: the proxy and the tools disk.
-    var commandEnvironment: [String] {
-        (network ? EgressProxy.guestEnvironment : []) + toolsEnvironment
-    }
-
-    /// Where the build script puts the variables sandboxes need, one `KEY=VALUE` per line. It's
-    /// read back as a file, not from the script's output, which keeps only its first megabyte.
+    /// Where the tools disk keeps the variables sandboxes need, such as PATH and JAVA_HOME, one
+    /// `KEY=VALUE` per line. The build script writes it.
     static let toolsEnvironmentPath = "/opt/tools/environment"
+
+    /// What commands in a booted sandbox get on top of the defaults: the proxy's variables, and
+    /// those of the tools disk this VM mounted, read from that disk. Call it once per boot and
+    /// keep the result: a rebuilt tools disk can change paths, and a running VM still has the
+    /// disk it booted with. Without a tools disk, there are none of those.
+    func commandEnvironment(in container: LinuxContainer) async -> [String] {
+        var environment = network ? EgressProxy.guestEnvironment : []
+        if let read = try? await Self.exec(["cat", "--", Self.toolsEnvironmentPath], in: container, timeoutSeconds: 10),
+           read.exitCode == 0 {
+            do {
+                environment += try Self.environmentLines(read.stdout)
+            } catch {
+                log("ignoring the tools disk's environment: \(error)")
+            }
+        }
+        return environment
+    }
 
     /// Builds the tools disk: a builder sandbox (a copy of the current base) mounts a new, empty
     /// disk writable at /opt/tools and runs `script` as root with the network. The script writes
-    /// the variables sandboxes need to `toolsEnvironmentPath`; the build fails without it.
+    /// the variables sandboxes need to `toolsEnvironmentPath`. The build fails without it, or
+    /// with a line that isn't a variable, since it's read back as a file rather than taken from
+    /// the script's output, which keeps only its first megabyte.
     func buildToolsDisk(script: URL, capacity: UInt64, timeoutSeconds: Int64) async throws -> (disk: URL, result: ExecResult, seconds: Double) {
         let clock = ContinuousClock()
         let start = clock.now
@@ -146,7 +151,6 @@ struct SandboxHost {
         try formatter.close()
 
         let result: ExecResult
-        let environment: [String]
         do {
             let build = try await runBuildScript(
                 name: "opt-tools", rootDisk: builderRoot,
@@ -156,13 +160,12 @@ struct SandboxHost {
             guard let text = build.readBack else {
                 throw SpikeError("The script didn't write \(Self.toolsEnvironmentPath), so sandboxes couldn't find the tools.")
             }
+            _ = try Self.environmentLines(text)
             result = build.result
-            environment = try Self.environmentLines(text)
         } catch {
             try? FileManager.default.removeItem(at: building)
             throw error
         }
-        try environment.joined(separator: "\n").write(to: toolsEnvironmentFile, atomically: true, encoding: .utf8)
         guard rename(building.path, toolsDisk.path) == 0 else {
             throw SpikeError("can't move the tools disk into place: \(errno)")
         }
@@ -287,10 +290,11 @@ struct SandboxHost {
             try await container.create()
             try await container.start()
             if proxy != nil { try await EgressProxy.startGuestForwarder(in: container) }
+            let environment = await commandEnvironment(in: container)
             let booted = clock.now
 
             let result = try await Self.exec(
-                ["/bin/sh", "-c", command], environment: commandEnvironment,
+                ["/bin/sh", "-c", command], environment: environment,
                 in: container, timeoutSeconds: timeoutSeconds)
             let ran = clock.now
 
