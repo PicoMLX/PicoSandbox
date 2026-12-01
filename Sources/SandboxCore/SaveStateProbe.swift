@@ -11,6 +11,8 @@ import Virtualization
 /// and its VM lives on a private dispatch queue, so this reaches the queue by
 /// reflection. Spike-only: real code would need an upstream API or a fork.
 enum SaveStateProbe {
+    // Virtualization exposes VM save and restore only on Apple silicon.
+    #if arch(arm64)
     static func run(host: SandboxHost, account: Account) async throws {
         var (manager, image, base) = try await host.prepare()
         let accountDisk = host.accountDisk(account)
@@ -106,4 +108,9 @@ enum SaveStateProbe {
             }
         }
     }
+    #else
+    static func run(host: SandboxHost, account: Account) async throws {
+        throw SpikeError("The VM save-state probe requires Apple silicon.")
+    }
+    #endif
 }
