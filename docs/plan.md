@@ -225,6 +225,9 @@ The spike includes a benchmark that runs the whole lifecycle from one command an
 - **A saved VM memory file must match its disk.** Restoring a checkpoint, or resetting, must delete any saved memory file first. Restoring old memory over a newer disk corrupts the file system.
 - **Saved memory files contain whatever was in the guest's memory,** including any credentials. That belongs in the credentials decision.
 - **GPL obligations if we ship the kernel.** Downloading it avoids that.
+- **Found in the spike: the ext4 disks have no journal.** Containerization's formatter makes ext4 without one, and the guest boot log confirms "r/w without journal". A crash of the app or the Mac while a sandbox writes can leave the disk inconsistent, and nothing checks it at boot. Options: add a journal to each account disk (`tune2fs -O has_journal`) or check the disk before boot. Decide before the private preview.
+- **Found in the spike: saving to disk breaks Containerization's own connection to `vminitd`.** New commands work after a restore, but the container's long-lived connection doesn't, so a normal stop fails afterwards. Using save to disk needs a redial in Containerization, as an upstream change or a small fork.
+- **Found in the spike: disk files likely don't shrink.** An account disk that held a 512 MB file deleted in the guest still has those blocks allocated on the Mac (751 MB after one benchmark run). The disk budget needs a way to give space back (TRIM, or compacting on checkpoint). Not yet verified.
 
 ## References
 

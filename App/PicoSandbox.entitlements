@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Not sandboxed, like PicoXcodeBridge: it keeps VM disks in Application Support and runs
+	     the VMs in-process through Containerization.
+
+	     Shares the port and token with Pico through the app group Pico Server, Pico Studio and
+	     PicoXcodeBridge share. A group. identifier is registered, so the provisioning profile
+	     must list it; with automatic signing Xcode registers it and creates the profile. -->
+	<key>com.apple.security.application-groups</key>
+	<array>
+		<string>group.com.starlingprotocol.pico</string>
+	</array>
+	<key>com.apple.security.virtualization</key>
+	<true/>
+</dict>
+</plist>
