@@ -50,7 +50,7 @@ actor SandboxPool {
             let container = try await self.container(for: account)
             return try await SandboxHost.exec(
                 arguments, workingDirectory: workingDirectory,
-                environment: self.host.network ? EgressProxy.guestEnvironment : [],
+                environment: self.host.commandEnvironment,
                 in: container, timeoutSeconds: timeoutSeconds)
         }
     }

@@ -18,7 +18,12 @@ apt-get install -y -q --no-install-recommends \
     build-essential pkg-config cmake \
     sqlite3 poppler-utils \
     python3-numpy python3-pandas python3-matplotlib python3-openpyxl python3-docx \
-    python3-pypdf python3-pil python3-bs4 python3-lxml python3-yaml
+    python3-pypdf python3-pil python3-bs4 python3-lxml python3-yaml \
+    ffmpeg imagemagick fonts-dejavu-core \
+    libcairo2-dev libpango1.0-dev
+# The last line is for Manim on the tools disk (/opt/tools): pycairo and manimpango ship only as
+# source for Linux, and build against Cairo and Pango. apt can't install into /opt/tools, so
+# system libraries live here.
 ln -sf /usr/bin/fdfind /usr/local/bin/fd
 
 # Fetches the latest release asset of a GitHub repository and checks it against the
@@ -76,12 +81,13 @@ rm -rf /var/lib/apt/lists/* /root/.npm /root/.cache /tmp/*
 npm cache clean --force 2>/dev/null || true
 
 step "versions"
-for tool in git rg fd jq yq ctags tmux python3 uv node npm corepack cmake gcc sqlite3 duckdb pdftotext ast-grep; do
+for tool in git rg fd jq yq ctags tmux python3 uv node npm corepack cmake gcc sqlite3 duckdb pdftotext ast-grep ffmpeg convert; do
     printf '%-10s ' "$tool"
     case $tool in
         ctags) ctags --version | head -1 ;;
         pdftotext) pdftotext -v 2>&1 | head -1 ;;
         duckdb) duckdb --version ;;
+        ffmpeg) ffmpeg -version | head -1 ;;
         *) "$tool" --version 2>&1 | head -1 ;;
     esac
 done

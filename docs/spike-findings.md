@@ -280,6 +280,43 @@ Started 2026-11-30. These are results from the command-line spike (`sandbox-spik
   - The disk file takes 1.85 GB on the Mac, because blocks freed by the cleanup step stay allocated. That's the "disk files don't shrink" item.
   - It's stored once per Mac however many accounts clone it, so the size matters for building or downloading the image, not per account.
 - **DuckDB's download:** 2.0 renamed its CLI download, from `duckdb_cli-linux-arm64.zip` to `duckdb-cli-linux-arm64.tar.gz`. The first build stopped there, at the checksum step.
+- **Later the same day:** ffmpeg 6.1, ImageMagick 6.9, DejaVu fonts, and the Cairo and Pango development libraries were added for the tools disk's Manim. Rebuilt, the base takes 57 s, uses 1.9 GB inside the disk and 2.4 GB on the Mac.
+
+## The tools disk (2026-11-30)
+
+**Why a separate disk:**
+- Large toolchains would otherwise be copied into every account's disk, and updating them would mean resetting every sandbox.
+- Instead, one disk holds them, and every sandbox mounts it read-only at `/opt/tools`. Several VMs can share one file because Containerization's `"ro"` option makes Virtualization open it read-only (`VZDiskImageStorageDeviceAttachment(readOnly: true)`).
+- Rebuilding it replaces the file. Running sandboxes keep the file they opened until they stop; the next boot gets the new one. Account disks don't change, so no one is reset.
+- apt installs into `/usr`, so system libraries stay in the base. The disk holds only toolchains that live in one directory.
+
+**How it's built:**
+- `sandbox-spike build-tools --script images/opt-tools.sh` boots a copy of the current base, with a new, empty, sparse disk (32 GiB capacity) writable at `/opt/tools` and the network open, and runs the script as root.
+- The script prints `PICO_ENV KEY=VALUE` lines. They're saved next to the disk as `opt-tools.env`, and commands in every sandbox get them: PATH with the toolchains' `bin` directories, `JAVA_HOME`, `CARGO_HOME=/root/.cargo`, `GOPATH=/root/go` and `TEXMFVAR` under `/root/.cache`. Downloads, builds and caches go to the account's own disk, since `/opt/tools` is read-only.
+- Each download is checked against a published SHA-256: go.dev's JSON, rustup's `.sha256` files, Adoptium's API, and GitHub's asset digests for pandoc and TinyTeX.
+- The environment has the last word on duplicate variables, because Linux's `getenv` returns the first match: later entries replace earlier ones in place. That has a unit test.
+
+**Result:**
+- **Build time:** 36 s with 4 vCPUs and 4 GB, including building pycairo and ManimPango from source. The first try stopped at TinyTeX: its `tlmgr` refuses to install packages until it updates itself.
+- **Contents:**
+
+  | Tool | Version | Size |
+  |---|---|---|
+  | Go | 1.27.4 | 277 MB |
+  | Rust (minimal profile, with clippy and rustfmt) | 1.100.1 | 527 MB |
+  | Java (Temurin JDK) | 21.0.13 | 347 MB |
+  | pandoc | 3.14 | 174 MB |
+  | TinyTeX, with Manim's LaTeX packages | TeX Live 2026 | 303 MB |
+  | Manim, in its own Python environment | 0.22.1 | 436 MB |
+
+- **Size:** 2.1 GB used inside the disk and 2.2 GB on the Mac, once per Mac.
+- **From a fresh sandbox (`scripts/tools-check.sh`):**
+  - `/opt/tools` is read-only;
+  - Go, Rust and Java each build and run a hello world;
+  - pandoc converts Markdown to HTML, and pdflatex makes a PDF;
+  - Manim renders a scene with a LaTeX formula and text: an 854×480 H.264 file.
+- **Through the app:** `scripts/mcp-smoke.py` now reads the app's own record from the app group and checks that commands see the tools disk: 11 of 11 pass.
+- **A catch:** the Manim environment uses the base's Python and its Cairo and Pango libraries. A sandbox cloned from an older base gets the tools disk on its next boot, but Manim fails there until a reset gives it the current base. The other toolchains need only the C library and gcc.
 
 ## Not done yet
 
@@ -287,4 +324,7 @@ Started 2026-11-30. These are results from the command-line spike (`sandbox-spik
 - The benchmark with a Pico model loaded and generating, and the build benchmark, which needs the `node:22-bookworm` image (381 MB, not downloaded yet).
 - The `container run` baseline, which needs Apple's `container` CLI installed.
 - Licences for the kernel and `vminitd`.
-- The filtered network.
+- Disk files don't shrink, and there's no disk budget per account.
+- Blocking the router's public IPv4 address.
+- Letting admins add their own tools to the tools disk.
+- PicoCore's sandbox instructions still name only git, Python, Node, gcc and cmake.

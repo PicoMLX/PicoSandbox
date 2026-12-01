@@ -1,21 +1,28 @@
-"""Smoke test for `sandbox-spike serve` over raw MCP HTTP.
+"""Smoke test for the Pico Sandbox app, or `sandbox-spike serve`, over raw MCP HTTP.
 
-Reads the port and token from discovery.json, then checks:
+Reads the port and token from the app's record in the shared app group, or from the
+discovery.json that `sandbox-spike serve` writes, then checks:
 - a wrong token is refused;
 - a tool call without an account in _meta is rejected;
 - two accounts each get their own sandbox: alice's file isn't visible to bob;
-- the run tool reports exit codes and time limits.
+- the run tool reports exit codes and time limits;
+- commands see the tools disk, when one is built.
 
 Usage: python3 -I scripts/mcp-smoke.py [path/to/discovery.json]
 """
 import json
 import os
+import plistlib
 import sys
 import urllib.error
 import urllib.request
 
-default = os.path.expanduser("~/Library/Application Support/PicoSandbox/discovery.json")
-discovery = json.load(open(sys.argv[1] if len(sys.argv) > 1 else default))
+if len(sys.argv) > 1:
+    discovery = json.load(open(sys.argv[1]))
+else:
+    group = os.path.expanduser("~/Library/Group Containers/group.com.starlingprotocol.pico")
+    with open(f"{group}/Library/Preferences/group.com.starlingprotocol.pico.plist", "rb") as defaults:
+        discovery = json.loads(plistlib.load(defaults)["picoSandbox.discovery"])
 url = f"http://127.0.0.1:{discovery['port']}/mcp"
 failures = 0
 
@@ -91,6 +98,12 @@ text = call("run", {"command": "sleep 30 & sleep 30; echo never", "timeout_secon
 check("run stops at its time limit", "[timed out after 2 s]" in text and "never" not in text, repr(text))
 text = call("run", {"command": "ps -eo args | grep -c '^sleep 30' || true"}, "smoke-bob")["result"]["content"][0]["text"]
 check("the time limit also killed the background child", text.startswith("0"), repr(text))
+
+tools = os.path.expanduser("~/Library/Application Support/PicoSandbox/store/tools/opt-tools.ext4")
+if os.path.exists(tools):
+    text = call("run", {"command": "go version && cargo --version && java -version 2>&1 | head -1 && manim --version"},
+                "smoke-alice")["result"]["content"][0]["text"]
+    check("commands see the tools disk", "go version" in text and "Manim" in text and text.endswith("[exit 0]"), repr(text))
 
 print(f"failures: {failures}")
 sys.exit(failures)

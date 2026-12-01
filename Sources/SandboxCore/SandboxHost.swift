@@ -1,8 +1,10 @@
 import Containerization
+import ContainerizationEXT4
 import ContainerizationOCI
 import CryptoKit
 import Foundation
 import Synchronization
+import SystemPackage
 
 /// Owns the files on the Mac and boots one account's sandbox at a time.
 ///
@@ -77,43 +79,121 @@ struct SandboxHost {
         let start = clock.now
         var host = self
         host.baseName = nil
-        var (manager, image, imageBase) = try await host.prepare()
+        let (_, _, imageBase) = try await host.prepare()
         let building = basesDirectory.appending(path: ".\(name).building.ext4")
         try? FileManager.default.removeItem(at: building)
         try Self.cloneBase(imageBase, to: building)
 
-        let account = try Account("build-\(name)")
-        let proxy = try await EgressProxy.start(account: account.name, policy: { NetworkPolicy(mode: .anyPublicHost, allowedHosts: []) })
-        defer { proxy.stop() }
-        let container = try await makeContainer(account: account, disk: building, manager: &manager, image: image, proxy: proxy)
         let result: ExecResult
         do {
-            try await container.create()
-            try await container.start()
-            try await EgressProxy.startGuestForwarder(in: container)
-            try await container.copyIn(from: script, to: URL(filePath: "/tmp/provision.sh"))
-            result = try await Self.exec(
-                ["/bin/sh", "/tmp/provision.sh"], environment: EgressProxy.guestEnvironment,
-                in: container, timeoutSeconds: timeoutSeconds)
-            _ = try await Self.exec("rm -f /tmp/provision.sh; sync", in: container, timeoutSeconds: 30)
-            try await container.stop()
+            // A base is built without the tools disk, so nothing in it depends on /opt/tools.
+            result = try await host.runBuildScript(
+                name: name, rootDisk: building, mounts: [], script: script, timeoutSeconds: timeoutSeconds,
+                log: basesDirectory.appending(path: "\(name).log"))
         } catch {
-            try? await container.stop()
             try? FileManager.default.removeItem(at: building)
             throw error
-        }
-
-        let output = "\(result.stdout)\n--- stderr\n\(result.stderr)\n--- exit \(result.exitCode)\n"
-        try? output.write(to: basesDirectory.appending(path: "\(name).log"), atomically: true, encoding: .utf8)
-        guard result.exitCode == 0, !result.timedOut else {
-            try? FileManager.default.removeItem(at: building)
-            throw SpikeError("The \(name) script failed (exit \(result.exitCode)); see bases/\(name).log.")
         }
         let base = basesDirectory.appending(path: "\(name).ext4")
         guard rename(building.path, base.path) == 0 else {
             throw SpikeError("can't move the \(name) base into place: \(errno)")
         }
         return (base, result, (clock.now - start).seconds)
+    }
+
+    // MARK: The tools disk
+
+    /// One read-only disk shared by every sandbox, mounted at `/opt/tools`. It holds
+    /// self-contained toolchains, so it can be rebuilt and replaced without resetting anyone's
+    /// disk: running sandboxes keep the file they opened until they stop, and new ones get the
+    /// new one. It's optional; sandboxes run without it until it's built.
+    var toolsDirectory: URL { store.appending(path: "tools") }
+    var toolsDisk: URL { toolsDirectory.appending(path: "opt-tools.ext4") }
+    private var toolsEnvironmentFile: URL { toolsDirectory.appending(path: "opt-tools.env") }
+
+    /// The variables the tools disk's build script published (`PICO_ENV KEY=VALUE`), such as
+    /// PATH and JAVA_HOME. Empty without a tools disk.
+    var toolsEnvironment: [String] {
+        guard FileManager.default.fileExists(atPath: toolsDisk.path),
+              let text = try? String(contentsOf: toolsEnvironmentFile, encoding: .utf8) else { return [] }
+        return text.split(separator: "\n").map(String.init).filter { $0.contains("=") }
+    }
+
+    /// What commands in a sandbox get on top of the defaults: the proxy and the tools disk.
+    var commandEnvironment: [String] {
+        (network ? EgressProxy.guestEnvironment : []) + toolsEnvironment
+    }
+
+    /// Builds the tools disk: a builder sandbox (a copy of the current base) mounts a new, empty
+    /// disk writable at /opt/tools and runs `script` as root with the network. The script prints
+    /// `PICO_ENV KEY=VALUE` lines for the variables sandboxes need.
+    func buildToolsDisk(script: URL, capacity: UInt64, timeoutSeconds: Int64) async throws -> (disk: URL, result: ExecResult, seconds: Double) {
+        let clock = ContinuousClock()
+        let start = clock.now
+        let (_, _, base) = try await prepare()
+        try FileManager.default.createDirectory(at: toolsDirectory, withIntermediateDirectories: true)
+        let builderRoot = toolsDirectory.appending(path: ".builder.ext4")
+        let building = toolsDirectory.appending(path: ".opt-tools.building.ext4")
+        try? FileManager.default.removeItem(at: builderRoot)
+        try? FileManager.default.removeItem(at: building)
+        defer { try? FileManager.default.removeItem(at: builderRoot) }
+        try Self.cloneBase(base, to: builderRoot)
+        let formatter = try EXT4.Formatter(FilePath(building.path), minDiskSize: capacity)
+        try formatter.close()
+
+        let result: ExecResult
+        do {
+            result = try await runBuildScript(
+                name: "opt-tools", rootDisk: builderRoot,
+                mounts: [.block(format: "ext4", source: building.path, destination: "/opt/tools", options: [])],
+                script: script, timeoutSeconds: timeoutSeconds, log: toolsDirectory.appending(path: "opt-tools.log"))
+        } catch {
+            try? FileManager.default.removeItem(at: building)
+            throw error
+        }
+        let environment = result.stdout.split(separator: "\n")
+            .filter { $0.hasPrefix("PICO_ENV ") }
+            .map { String($0.dropFirst("PICO_ENV ".count)) }
+        try environment.joined(separator: "\n").write(to: toolsEnvironmentFile, atomically: true, encoding: .utf8)
+        guard rename(building.path, toolsDisk.path) == 0 else {
+            throw SpikeError("can't move the tools disk into place: \(errno)")
+        }
+        return (toolsDisk, result, (clock.now - start).seconds)
+    }
+
+    /// Boots `rootDisk` with `mounts` and the network open to any public host (the script is
+    /// the admin's own), runs `script` as root, and shuts the VM down cleanly. Throws, after
+    /// writing the output to `log`, when the script fails.
+    private func runBuildScript(
+        name: String, rootDisk: URL, mounts: [Containerization.Mount], script: URL, timeoutSeconds: Int64, log logFile: URL
+    ) async throws -> ExecResult {
+        var (manager, image, _) = try await prepare()
+        let account = try Account("build-\(name)")
+        let proxy = try await EgressProxy.start(account: account.name, policy: { NetworkPolicy(mode: .anyPublicHost, allowedHosts: []) })
+        defer { proxy.stop() }
+        let container = try await makeContainer(
+            account: account, disk: rootDisk, manager: &manager, image: image, proxy: proxy, mounts: mounts)
+        let result: ExecResult
+        do {
+            try await container.create()
+            try await container.start()
+            try await EgressProxy.startGuestForwarder(in: container)
+            try await container.copyIn(from: script, to: URL(filePath: "/tmp/build.sh"))
+            result = try await Self.exec(
+                ["/bin/sh", "/tmp/build.sh"], environment: EgressProxy.guestEnvironment,
+                in: container, timeoutSeconds: timeoutSeconds)
+            _ = try await Self.exec("rm -f /tmp/build.sh; sync", in: container, timeoutSeconds: 30)
+            try await container.stop()
+        } catch {
+            try? await container.stop()
+            throw error
+        }
+        let output = "\(result.stdout)\n--- stderr\n\(result.stderr)\n--- exit \(result.exitCode)\n"
+        try? output.write(to: logFile, atomically: true, encoding: .utf8)
+        guard result.exitCode == 0, !result.timedOut else {
+            throw SpikeError("The \(name) script failed (exit \(result.exitCode)); see \(logFile.path).")
+        }
+        return result
     }
 
     /// The base image as ext4 with a JBD2 journal, so a crash while a sandbox writes leaves a
@@ -180,7 +260,7 @@ struct SandboxHost {
             let booted = clock.now
 
             let result = try await Self.exec(
-                ["/bin/sh", "-c", command], environment: network ? EgressProxy.guestEnvironment : [],
+                ["/bin/sh", "-c", command], environment: commandEnvironment,
                 in: container, timeoutSeconds: timeoutSeconds)
             let ran = clock.now
 
@@ -205,11 +285,14 @@ struct SandboxHost {
     }
 
     /// A container for the account's disk, created but not started. With a `proxy`, its socket
-    /// is relayed into the guest; there is still no network device.
+    /// is relayed into the guest; there is still no network device. `mounts` defaults to the
+    /// tools disk, read-only at /opt/tools, when it has been built.
     func makeContainer(
         account: Account, disk: URL, manager: inout ContainerManager, image: Containerization.Image,
-        proxy: EgressProxy? = nil
+        proxy: EgressProxy? = nil, mounts: [Containerization.Mount]? = nil
     ) async throws -> LinuxContainer {
+        let extraMounts = mounts ?? (FileManager.default.fileExists(atPath: toolsDisk.path)
+            ? [.block(format: "ext4", source: toolsDisk.path, destination: "/opt/tools", options: ["ro"])] : [])
         // ContainerManager writes the boot log to store/containers/<id>/.
         let id = "pico-\(account.name)"
         try FileManager.default.createDirectory(
@@ -229,6 +312,7 @@ struct SandboxHost {
             // The sandbox idles; commands run through exec.
             config.process.arguments = ["sleep", "infinity"]
             config.process.workingDirectory = "/root"
+            config.mounts.append(contentsOf: extraMounts)
             if let proxy {
                 config.sockets = [UnixSocketConfiguration(
                     source: URL(filePath: proxy.socketPath),
@@ -245,6 +329,23 @@ struct SandboxHost {
         "PIP_DISABLE_PIP_VERSION_CHECK=1", "NPM_CONFIG_UPDATE_NOTIFIER=false", "NPM_CONFIG_FUND=false",
     ]
 
+    /// `KEY=VALUE` entries with later keys replacing earlier ones, so the tools disk's PATH wins
+    /// over the default. (With duplicates, Linux's getenv returns the first.)
+    static func mergedEnvironment(_ entries: [String]) -> [String] {
+        var merged: [String] = []
+        var positions: [Substring: Int] = [:]
+        for entry in entries {
+            let key = entry.split(separator: "=", maxSplits: 1).first ?? Substring(entry)
+            if let position = positions[key] {
+                merged[position] = entry
+            } else {
+                positions[key] = merged.count
+                merged.append(entry)
+            }
+        }
+        return merged
+    }
+
     /// Runs a shell command with `/bin/sh -c`.
     static func exec(_ command: String, in container: LinuxContainer, timeoutSeconds: Int64) async throws -> ExecResult {
         try await exec(["/bin/sh", "-c", command], in: container, timeoutSeconds: timeoutSeconds)
@@ -258,11 +359,12 @@ struct SandboxHost {
     ) async throws -> ExecResult {
         let stdout = OutputBuffer()
         let stderr = OutputBuffer()
+        let variables = Self.mergedEnvironment(
+            ["PATH=\(LinuxProcessConfiguration.defaultPath)", "HOME=/root"] + Self.agentEnvironment + environment)
         let process = try await container.exec("exec-\(UUID().uuidString.prefix(8).lowercased())") { config in
             config.arguments = arguments
             config.workingDirectory = workingDirectory
-            config.environmentVariables = ["PATH=\(LinuxProcessConfiguration.defaultPath)", "HOME=/root"]
-                + Self.agentEnvironment + environment
+            config.environmentVariables = variables
             config.stdout = stdout
             config.stderr = stderr
         }

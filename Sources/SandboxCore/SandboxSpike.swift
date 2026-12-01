@@ -8,7 +8,7 @@ public struct SandboxSpike: AsyncParsableCommand {
         abstract: "Phase 0 spike: per-account Linux sandboxes on Containerization.",
         subcommands: [
             Setup.self, Run.self, CreateCheckpoint.self, ListCheckpoints.self, Restore.self, Reset.self,
-            Bench.self, SaveProbe.self, Serve.self, Provision.self,
+            Bench.self, SaveProbe.self, Serve.self, Provision.self, BuildTools.self,
         ]
     )
 
@@ -52,6 +52,29 @@ struct Provision: AsyncParsableCommand {
         print(result.stdout.split(separator: "\n", omittingEmptySubsequences: false).suffix(25).joined(separator: "\n"))
         let allocated = (try? base.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0
         print(String(format: "built %@ in %.0f s; %d MB on the Mac", base.lastPathComponent, seconds, allocated / 1_048_576))
+    }
+}
+
+struct BuildTools: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "build-tools",
+        abstract: "Build the shared read-only tools disk that every sandbox mounts at /opt/tools."
+    )
+
+    @OptionGroup var options: HostOptions
+    @Option(help: "The script to run as root with /opt/tools writable, such as images/opt-tools.sh.")
+    var script: String
+    @Option(help: "The disk's capacity in GiB; it's sparse, so unused space costs nothing.")
+    var capacity: UInt64 = 32
+    @Option(help: "Seconds before the script is stopped.")
+    var timeout: Int64 = 5400
+
+    func run() async throws {
+        let (disk, result, seconds) = try await options.host.buildToolsDisk(
+            script: URL(filePath: script), capacity: capacity.gib(), timeoutSeconds: timeout)
+        print(result.stdout.split(separator: "\n", omittingEmptySubsequences: false).suffix(30).joined(separator: "\n"))
+        let allocated = (try? disk.resourceValues(forKeys: [.totalFileAllocatedSizeKey]).totalFileAllocatedSize) ?? 0
+        print(String(format: "built %@ in %.0f s; %d MB on the Mac", disk.lastPathComponent, seconds, allocated / 1_048_576))
     }
 }
 
