@@ -10,7 +10,8 @@ struct PicoSandboxApp: App {
         MenuBarExtra {
             SandboxMenu(controller: delegate.controller)
         } label: {
-            Image(systemName: delegate.controller.symbolName)
+            Image(nsImage: delegate.controller.menuBarImage)
+                .accessibilityLabel("Pico Sandbox")
         }
         .menuBarExtraStyle(.menu)
 
@@ -96,8 +97,26 @@ final class SandboxController {
     private var token: String?
     private var serverTask: Task<Void, Never>?
 
-    var symbolName: String {
-        lastError != nil ? "exclamationmark.triangle" : port == nil ? "shippingbox" : "shippingbox.fill"
+    /// The Pico mark in a frame, with an SF Symbols badge while starting or after an error.
+    var menuBarImage: NSImage {
+        Self.menuBarImage(lastError != nil ? .picoSandboxTrianglebadgeExclamationmark
+                          : port == nil ? .picoSandboxBadgeClock : .picoSandbox)
+    }
+
+    /// A symbol as the menu bar shows it, the frame and badge a lighter tone than the bars.
+    /// MenuBarExtra drops a symbol's hierarchical tones, so the symbol is drawn into a template
+    /// image, where its transparency carries them and the menu bar still tints it. Every state
+    /// gets the badged symbols' size, with the frame top left, so the item keeps its width.
+    private static func menuBarImage(_ resource: ImageResource) -> NSImage {
+        let symbol = NSImage(resource: resource)
+        let toned = symbol.withSymbolConfiguration(NSImage.SymbolConfiguration(hierarchicalColor: .black)) ?? symbol
+        let size = NSImage(resource: .picoSandboxBadgeClock).size
+        let image = NSImage(size: size, flipped: false) { _ in
+            toned.draw(in: NSRect(origin: NSPoint(x: 0, y: size.height - toned.size.height), size: toned.size))
+            return true
+        }
+        image.isTemplate = true
+        return image
     }
 
     var statusDescription: String {
