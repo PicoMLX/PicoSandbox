@@ -4,6 +4,71 @@ import Foundation
 import NIOCore
 import NIOPosix
 
+/// Which hosts sandboxes may reach. Whatever the mode, the proxy never connects to the Mac, the
+/// local network, link-local addresses or ports other than 80 and 443.
+public struct NetworkPolicy: Codable, Sendable, Equatable {
+    public enum Mode: String, Codable, Sendable, CaseIterable {
+        /// Every request is refused.
+        case off
+        /// Only hosts matching `allowedHosts`.
+        case allowList
+        /// Any public host.
+        case anyPublicHost
+    }
+
+    public var mode: Mode
+    /// Exact hosts (`pypi.org`) or wildcards for subdomains (`*.githubusercontent.com`, which
+    /// doesn't match the apex). Matching ignores case and a trailing dot.
+    public var allowedHosts: [String]
+
+    public init(mode: Mode, allowedHosts: [String]) {
+        self.mode = mode
+        self.allowedHosts = allowedHosts
+    }
+
+    /// Where packages and code come from, for the tools in the image.
+    public static let defaultAllowedHosts = [
+        // Ubuntu packages (arm64 uses ports; the others for completeness)
+        "ports.ubuntu.com", "archive.ubuntu.com", "security.ubuntu.com",
+        // Python
+        "pypi.org", "files.pythonhosted.org", "astral.sh",
+        // JavaScript
+        "registry.npmjs.org", "registry.yarnpkg.com", "nodejs.org",
+        // GitHub, including release downloads and raw files
+        "github.com", "*.github.com", "*.githubusercontent.com",
+        // Rust and Go
+        "crates.io", "static.crates.io", "index.crates.io", "static.rust-lang.org",
+        "proxy.golang.org", "sum.golang.org",
+        // Ruby and Java
+        "rubygems.org", "repo.maven.apache.org", "repo1.maven.org",
+    ]
+
+    public static let `default` = NetworkPolicy(mode: .allowList, allowedHosts: defaultAllowedHosts)
+
+    /// Whether the policy lets a sandbox reach `host` (before the address checks).
+    public func permits(host: String) -> Bool {
+        switch mode {
+        case .off: return false
+        case .anyPublicHost: return true
+        case .allowList:
+            let host = Self.normalized(host)
+            return allowedHosts.contains { entry in
+                let entry = Self.normalized(entry)
+                if entry.hasPrefix("*.") {
+                    return host.hasSuffix(String(entry.dropFirst(1))) && host.count > entry.count - 1
+                }
+                return !entry.isEmpty && host == entry
+            }
+        }
+    }
+
+    private static func normalized(_ host: String) -> String {
+        var host = host.trimmingCharacters(in: .whitespaces).lowercased()
+        while host.hasSuffix(".") { host.removeLast() }
+        return host
+    }
+}
+
 /// The only way out of a sandbox: an HTTP(S) proxy on the Mac, one per running sandbox.
 ///
 /// The VM has no network device. Containerization relays this proxy's Unix socket into the
@@ -32,15 +97,18 @@ final class EgressProxy: Sendable {
     let account: String
     let socketPath: String
     private let channel: Channel
+    /// Asked on every new connection, so a changed policy applies at once.
+    private let policy: @Sendable () -> NetworkPolicy
 
-    private init(account: String, socketPath: String, channel: Channel) {
+    private init(account: String, socketPath: String, channel: Channel, policy: @escaping @Sendable () -> NetworkPolicy) {
         self.account = account
         self.socketPath = socketPath
         self.channel = channel
+        self.policy = policy
     }
 
     /// Starts listening on a new Unix socket for `account`'s sandbox.
-    static func start(account: String) async throws -> EgressProxy {
+    static func start(account: String, policy: @escaping @Sendable () -> NetworkPolicy) async throws -> EgressProxy {
         // Unix socket paths are limited to 104 bytes, so not under Application Support.
         let folder = FileManager.default.temporaryDirectory.appending(path: "pico-sandbox")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
@@ -54,7 +122,7 @@ final class EgressProxy: Sendable {
                 }
             }
         chmod(socketPath, 0o600)
-        let proxy = EgressProxy(account: account, socketPath: socketPath, channel: server.channel)
+        let proxy = EgressProxy(account: account, socketPath: socketPath, channel: server.channel, policy: policy)
         Task {
             try? await server.executeThenClose { inbound in
                 try await withThrowingDiscardingTaskGroup { group in
@@ -129,6 +197,18 @@ final class EgressProxy: Sendable {
             guard Self.allowedPorts.contains(port) else {
                 log("[\(account)] blocked \(host):\(port): port not allowed")
                 try await Self.reply(clientOut, 403, "Only ports 80 and 443 are allowed.")
+                return
+            }
+            let policy = policy()
+            guard policy.permits(host: host) else {
+                if policy.mode == .off {
+                    log("[\(account)] blocked \(host):\(port): the network is off")
+                    try await Self.reply(clientOut, 403, "The network is off for sandboxes on this Mac.")
+                } else {
+                    log("[\(account)] blocked \(host):\(port): not on the allowlist")
+                    try await Self.reply(clientOut, 403,
+                        "\(host) isn't on this Mac's sandbox allowlist. An admin can add it in Pico Sandbox's settings.")
+                }
                 return
             }
             let addresses = await Self.resolve(host: host, port: port)

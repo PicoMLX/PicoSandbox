@@ -258,8 +258,14 @@ struct HostOptions: ParsableArguments {
     @Option(help: "Memory per sandbox in MiB, before vminitd's overhead.")
     var memory: UInt64 = 1024
 
-    @Flag(help: "Let sandboxes reach the internet through the filtering proxy (HTTP and HTTPS only; never the Mac, the LAN or link-local).")
-    var network = false
+    @Flag(inversion: .prefixedNo, help: "Let sandboxes reach allowed hosts through the filtering proxy (HTTP and HTTPS only; never the Mac, the LAN or link-local).")
+    var network = true
+
+    @Flag(help: "Allow any public host instead of the default allowlist.")
+    var allowAllHosts = false
+
+    @Option(help: "Also allow this host, such as example.com or *.example.com. Repeatable.")
+    var allow: [String] = []
 
     @Option(help: "The provisioned base for new and reset sandboxes; the plain image until it's built. Pass an empty string for the plain image.")
     var base = "tools"
@@ -267,9 +273,12 @@ struct HostOptions: ParsableArguments {
     var host: SandboxHost {
         let root = root.map { URL(filePath: $0) }
             ?? URL.applicationSupportDirectory.appending(path: "PicoSandbox")
+        let policy = NetworkPolicy(
+            mode: allowAllHosts ? .anyPublicHost : .allowList,
+            allowedHosts: NetworkPolicy.defaultAllowedHosts + allow)
         return SandboxHost(
             root: root, baseImage: image, debugKernel: debugKernel, cpus: cpus, memoryMiB: memory, network: network,
-            baseName: base.isEmpty ? nil : base)
+            networkPolicy: { policy }, baseName: base.isEmpty ? nil : base)
     }
 }
 

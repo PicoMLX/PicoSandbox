@@ -125,7 +125,7 @@ actor SandboxPool {
                 log("[\(account.name)] new disk")
             }
             let start = ContinuousClock.now
-            if host.network { proxy = try await EgressProxy.start(account: account.name) }
+            if host.network { proxy = try await EgressProxy.start(account: account.name, policy: host.networkPolicy) }
             // Without networking, create doesn't change the manager, so a copy is fine.
             var manager = self.manager
             let container = try await host.makeContainer(

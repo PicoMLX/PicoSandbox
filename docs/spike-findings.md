@@ -223,6 +223,40 @@ Started 2026-11-30. These are results from the command-line spike (`sandbox-spik
 - **No allow list or bandwidth limit yet.** The network default (on or off, and whether to use an allow list) is still decision 4 in the plan.
 - **The proxy sees host names, not content,** and logs one line per connection.
 
+## The allowlist, with the network on by default (2026-11-30)
+
+**Decided:** the network is on by default, limited to an allowlist that an admin can edit.
+
+**How it works:**
+- **The policy:** `NetworkPolicy` has three modes: off, allowed hosts only (the default), and any public host.
+  - Entries are exact hosts (`pypi.org`) or subdomain wildcards (`*.githubusercontent.com`, which doesn't match the bare domain). Matching ignores case and a trailing dot.
+  - The proxy asks for the policy on every new connection, so a change applies at once.
+  - The checks against the Mac, the LAN, link-local and ports other than 80 and 443 apply in every mode.
+- **Refusals:** a refused host gets a 403 naming the fix: "example.com isn't on this Mac's sandbox allowlist. An admin can add it in Pico Sandbox's settings." The proxy logs the reason.
+- **The default list:** 21 package sources:
+  - Ubuntu, PyPI and astral.sh;
+  - npm, Yarn and nodejs.org;
+  - GitHub, including `*.github.com` and `*.githubusercontent.com`;
+  - crates.io and the Rust downloads, the Go module proxy, RubyGems and Maven Central.
+- **The app:**
+  - It stores the policy as JSON in the shared app group `group.com.starlingprotocol.pico`, under `picoSandbox.network`. It writes the default on first launch, so Pico Server can read or edit the same settings later.
+  - Its new Settings window (menu → Settings…, ⌘,) has an internet-access picker and a one-host-per-line list with "Restore Default Hosts". I haven't seen it on screen; it builds and the saved default was read back.
+- **The command-line tool:** the network is on by default (`--no-network` turns it off), with `--allow-all-hosts` and a repeatable `--allow <host>`.
+- **Image builds** (`provision`) allow any public host, because the build script is the admin's own.
+
+**Checked:**
+- **Tests:** `NetworkPolicyTests`, 6 tests, cover exact and wildcard matching, lookalikes (`evil-pypi.org`, `pypi.org.evil.com`, `xgithubusercontent.com`), blank entries, the modes, the default list and JSON. With `EgressPolicyTests`, `swift test` runs 14 tests and they all pass.
+- **Through the app's MCP server:** PyPI and npm returned 200, and `objects.githubusercontent.com` answered with GitHub's own 404. `example.com` was refused with the allowlist message, and `192.168.1.1` with 403.
+- **`scripts/network-test.sh allowlist`:**
+  - with the default list, PyPI and GitHub returned 200 and `example.com` was refused;
+  - with `--allow example.com`, it returned 200 while `www.example.com` was still refused;
+  - with `--allow-all-hosts`, `example.com` returned 200.
+- **`scripts/network-test.sh blocked`,** now run with any public host allowed: every Mac, LAN, link-local, metadata, unique-local and mapped address was still refused (26 × 403), and only `example.com` returned 200.
+
+**Still to do:**
+- PicoCore's Pico Sandbox instructions still say the sandbox has no network access.
+- Pico Server could show the same setting, but doesn't yet.
+
 ## The tools image (2026-11-30)
 
 **How it's built:**

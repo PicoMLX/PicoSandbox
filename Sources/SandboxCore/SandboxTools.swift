@@ -14,7 +14,9 @@ enum SandboxTools {
 
     static let instructions = """
         A Linux computer (Ubuntu 24.04) for this Pico account only. It keeps its files between \
-        commands and between chats, and has no network access. Commands run as root in /root.
+        commands and between chats. Commands run as root in /root. It reaches the hosts this Mac \
+        allows (by default package sources such as Ubuntu, PyPI, npm and GitHub) over HTTP and \
+        HTTPS; a refused host answers 403 and names the setting to change.
         """
 
     static func makeServer(pool: SandboxPool) async -> Server {

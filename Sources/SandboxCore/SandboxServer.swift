@@ -23,14 +23,16 @@ public enum SandboxService {
     }
 
     /// Serves until cancelled, then shuts down every sandbox cleanly. Calls `onListening`
-    /// with the port and token once the server accepts connections.
+    /// with the port and token once the server accepts connections. `networkPolicy` is asked
+    /// on every new connection a sandbox makes, so changes apply at once.
     public static func serve(
-        root: URL = defaultRoot, port: Int, idleSeconds: Int, maxRunning: Int, network: Bool = false,
+        root: URL = defaultRoot, port: Int, idleSeconds: Int, maxRunning: Int,
+        networkPolicy: @escaping @Sendable () -> NetworkPolicy = { .default },
         onListening: @escaping @Sendable (_ port: Int, _ token: String) async -> Void
     ) async throws {
         let host = SandboxHost(
             root: root, baseImage: SandboxHost.defaultBaseImage, debugKernel: false, cpus: 2, memoryMiB: 1024,
-            network: network)
+            network: true, networkPolicy: networkPolicy)
         try await serve(host: host, port: port, idleSeconds: idleSeconds, maxRunning: maxRunning, onListening: onListening)
     }
 

@@ -1,17 +1,21 @@
 #!/bin/sh
 # Live tests for the filtered network, run in a throwaway account's sandbox with --network.
 #
-#   scripts/network-test.sh tools    apt over HTTP, then curl, git, pip and npm over HTTPS
-#   scripts/network-test.sh blocked  the Mac, the LAN, link-local and other ports stay blocked
+#   scripts/network-test.sh tools      apt over HTTP, then curl, git, pip and npm over HTTPS
+#   scripts/network-test.sh blocked    the Mac, the LAN, link-local and other ports stay blocked
+#   scripts/network-test.sh allowlist  unlisted hosts are refused by default, allowed with --allow-all-hosts
 #
 # Each command boots the sandbox, runs, and stops it; the account's disk keeps what tools installs.
+# The default policy is the allowlist (NetworkPolicy.default); `blocked` uses --allow-all-hosts so
+# the address checks, not the allowlist, are what refuse each request.
 set -u
 cd "$(dirname "$0")/.."
 BIN="${BIN:-.build/out/Products/Debug/sandbox-spike}"
 ACCOUNT="${ACCOUNT:-net-probe}"
 
-run() {  # run <timeout> <command>
-    "$BIN" run --network --account "$ACCOUNT" --timeout "$1" "$2"
+run() {  # run <timeout> <command> [extra options]
+    timeout=$1; command=$2; shift 2
+    "$BIN" run --network --account "$ACCOUNT" --timeout "$timeout" "$@" "$command"
 }
 
 case "${1:-}" in
@@ -22,7 +26,7 @@ tools)
         apt-get update 2>&1 | tail -2
         apt-get install -y --no-install-recommends ca-certificates curl git python3-pip 2>&1 | tail -1
         echo "== curl over https"
-        curl -sS -o /dev/null -w "%{http_code} %{remote_ip}\n" https://example.com/
+        curl -sS -o /dev/null -w "%{http_code}\n" https://pypi.org/simple/six/
         echo "== git clone over https"
         rm -rf /root/hello && git clone -q --depth 1 https://github.com/octocat/Hello-World.git /root/hello && ls /root/hello
         echo "== pip over https"
@@ -59,10 +63,19 @@ blocked)
         try http://example.com:8080/
         echo '== still allowed'
         try https://example.com/
-    "
+    " --allow-all-hosts
+    ;;
+allowlist)
+    check='printf "%-28s " "$1"; curl -sS -o /dev/null -m 15 -w "%{http_code}\n" "$1" 2>&1 | tail -1'
+    echo "== the default allowlist"
+    run 120 "try() { $check; }; try https://pypi.org/simple/six/; try https://github.com/; try https://example.com/"
+    echo "== with --allow example.com"
+    run 120 "try() { $check; }; try https://example.com/; try https://www.example.com/" --allow example.com
+    echo "== with --allow-all-hosts"
+    run 120 "try() { $check; }; try https://example.com/" --allow-all-hosts
     ;;
 *)
-    echo "usage: $0 tools|blocked" >&2
+    echo "usage: $0 tools|blocked|allowlist" >&2
     exit 2
     ;;
 esac

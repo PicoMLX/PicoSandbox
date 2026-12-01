@@ -13,6 +13,10 @@ struct PicoSandboxApp: App {
             Image(systemName: delegate.controller.symbolName)
         }
         .menuBarExtraStyle(.menu)
+
+        Settings {
+            NetworkSettingsView()
+        }
     }
 }
 
@@ -55,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 struct SandboxMenu: View {
     let controller: SandboxController
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         Text(controller.statusDescription)
@@ -63,6 +68,12 @@ struct SandboxMenu: View {
             Text(message)
         }
         Divider()
+        Button("Settings…") {
+            // A menu-bar app has to come to the front for its Settings window to show.
+            NSApp.activate()
+            openSettings()
+        }
+        .keyboardShortcut(",")
         Button("Open Data Folder") { NSWorkspace.shared.open(SandboxService.defaultRoot) }
         Divider()
         Button("Quit Pico Sandbox") { NSApp.terminate(nil) }
@@ -95,9 +106,12 @@ final class SandboxController {
     }
 
     func start() {
+        NetworkSettings.saveDefaultIfMissing()
         serverTask = Task {
             do {
-                try await SandboxService.serve(port: Self.port, idleSeconds: 60, maxRunning: 2) { port, token in
+                try await SandboxService.serve(
+                    port: Self.port, idleSeconds: 60, maxRunning: 2, networkPolicy: { NetworkSettings.load() }
+                ) { port, token in
                     await MainActor.run { self.didStart(port: port, token: token) }
                 }
             } catch is CancellationError {
@@ -127,7 +141,8 @@ final class SandboxController {
     }
 
     /// Writes the port, token and status where Pico looks. Without a port there's nothing to
-    /// connect to, so the entry is removed.
+    /// connect to, so the entry is removed. The network settings (`NetworkSettings`) live in the
+    /// same app group, so Pico Server can read them too.
     func publish(status: String) {
         for group in Self.appGroups {
             guard let defaults = UserDefaults(suiteName: group) else { continue }
@@ -138,5 +153,72 @@ final class SandboxController {
                 defaults.removeObject(forKey: SandboxService.discoveryKey)
             }
         }
+    }
+}
+
+// MARK: - Network settings
+
+/// The network policy, kept in the shared app group so Pico Server can show or edit the same
+/// settings later. The proxy reads it on every new connection, so a change applies at once.
+enum NetworkSettings {
+    static let appGroup = "group.com.starlingprotocol.pico"
+    static let key = "picoSandbox.network"
+
+    static func load() -> NetworkPolicy {
+        guard let data = UserDefaults(suiteName: appGroup)?.data(forKey: key),
+              let policy = try? JSONDecoder().decode(NetworkPolicy.self, from: data) else { return .default }
+        return policy
+    }
+
+    static func save(_ policy: NetworkPolicy) {
+        guard let data = try? JSONEncoder().encode(policy) else { return }
+        UserDefaults(suiteName: appGroup)?.set(data, forKey: key)
+    }
+
+    /// Writes the default on first launch, so other apps in the group see what applies.
+    static func saveDefaultIfMissing() {
+        if UserDefaults(suiteName: appGroup)?.data(forKey: key) == nil { save(.default) }
+    }
+}
+
+struct NetworkSettingsView: View {
+    @State private var mode = NetworkSettings.load().mode
+    @State private var hosts = NetworkSettings.load().allowedHosts.joined(separator: "\n")
+
+    var body: some View {
+        Form {
+            Picker("Internet access", selection: $mode) {
+                Text("Allowed hosts only").tag(NetworkPolicy.Mode.allowList)
+                Text("Any public website").tag(NetworkPolicy.Mode.anyPublicHost)
+                Text("Off").tag(NetworkPolicy.Mode.off)
+            }
+            Section {
+                TextEditor(text: $hosts)
+                    .font(.body.monospaced())
+                    .frame(minHeight: 240)
+                Button("Restore Default Hosts") {
+                    hosts = NetworkPolicy.defaultAllowedHosts.joined(separator: "\n")
+                }
+            } header: {
+                Text("Allowed hosts")
+            } footer: {
+                Text("One host per line. *.example.com allows every subdomain of example.com, but not example.com itself.")
+            }
+            .disabled(mode != .allowList)
+            Text("Whatever this says, sandboxes never reach this Mac, your local network or link-local addresses, and use only ports 80 and 443. Changes apply to the next connection.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .formStyle(.grouped)
+        .frame(width: 480)
+        .onChange(of: mode) { save() }
+        .onChange(of: hosts) { save() }
+    }
+
+    private func save() {
+        let list = hosts.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        NetworkSettings.save(NetworkPolicy(mode: mode, allowedHosts: list))
     }
 }

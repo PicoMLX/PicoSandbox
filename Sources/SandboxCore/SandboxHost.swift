@@ -25,6 +25,8 @@ struct SandboxHost {
     var memoryMiB: UInt64
     /// Whether sandboxes reach the internet through `EgressProxy`. Off: no way out at all.
     var network = false
+    /// Which hosts the proxy allows, asked on every new connection.
+    var networkPolicy: @Sendable () -> NetworkPolicy = { .default }
     /// The provisioned base that new and reset sandboxes start from (`bases/<name>.ext4`, made by
     /// `provision`). Until it's built, they start from the plain image.
     var baseName: String? = "tools"
@@ -81,7 +83,7 @@ struct SandboxHost {
         try Self.cloneBase(imageBase, to: building)
 
         let account = try Account("build-\(name)")
-        let proxy = try await EgressProxy.start(account: account.name)
+        let proxy = try await EgressProxy.start(account: account.name, policy: { NetworkPolicy(mode: .anyPublicHost, allowedHosts: []) })
         defer { proxy.stop() }
         let container = try await makeContainer(account: account, disk: building, manager: &manager, image: image, proxy: proxy)
         let result: ExecResult
@@ -167,7 +169,7 @@ struct SandboxHost {
         }
         let cloned = clock.now
 
-        let proxy = network ? try await EgressProxy.start(account: account.name) : nil
+        let proxy = network ? try await EgressProxy.start(account: account.name, policy: networkPolicy) : nil
         defer { proxy?.stop() }
         let container = try await makeContainer(account: account, disk: disk, manager: &manager, image: image, proxy: proxy)
 
