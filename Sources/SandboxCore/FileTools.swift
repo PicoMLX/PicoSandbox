@@ -1,8 +1,10 @@
 import Foundation
 import MCP
+import UniformTypeIdentifiers
 
-/// The parts of the file tools that don't need a VM: matching edits, and turning what ripgrep,
-/// fd, find and sed print into replies. Limits and wording follow Pi's coding agent
+/// The parts of the file tools that don't need a VM: matching edits, turning what ripgrep, fd,
+/// find and sed print into replies, and the content `share_file` returns. Limits and wording
+/// follow Pi's coding agent
 /// (earendil-works/pi, packages/coding-agent/src/core/tools), so a model that knows Pi's tools
 /// knows these.
 enum FileTools {
@@ -10,6 +12,8 @@ enum FileTools {
     static let maxLines = 2000
     static let maxBytes = 50 * 1024
     static let maxGrepLineLength = 500
+    /// The most `share_file` sends of one file, as Pico Server keeps at most.
+    static let maxShareBytes = 25 << 20
 
     // MARK: edit_file
 
@@ -367,6 +371,66 @@ enum FileTools {
             notes.append("\(limit) entries limit reached. Use limit=\(limit * 2) for more")
         }
         return withinLimits(entries, notes: notes)
+    }
+
+    // MARK: share_file
+
+    /// `share_file`'s result: a line for the model, then the file as MCP image content for an
+    /// image, audio content for audio, and otherwise an embedded resource with a blob. SVG goes
+    /// as a resource, since it can carry scripts. Every file block names its sandbox path in a
+    /// `sandbox://` URI: a resource's `uri`, or `_meta["pico.ai/uri"]` on image and audio.
+    static func sharedContent(path: String, data: Data) -> [Tool.Content] {
+        let name = URL(filePath: path).lastPathComponent
+        let type = mimeType(path: path, data: data)
+        let uri = "sandbox://" + (path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path)
+        let meta = Metadata(additionalFields: ["pico.ai/uri": .string(uri)])
+        let file: Tool.Content = switch type {
+        case "image/svg+xml": .resource(resource: .binary(data, uri: uri, mimeType: type))
+        case _ where type.hasPrefix("image/"): .image(data: data.base64EncodedString(), mimeType: type, _meta: meta)
+        case _ where type.hasPrefix("audio/"): .audio(data: data.base64EncodedString(), mimeType: type, _meta: meta)
+        default: .resource(resource: .binary(data, uri: uri, mimeType: type))
+        }
+        return [.text(text: "Sent \(name) (\(sizeText(data.count)), \(type))."), file]
+    }
+
+    /// The type from the file's extension, or, without a known one, from its first bytes.
+    static func mimeType(path: String, data: Data) -> String {
+        let pathExtension = URL(filePath: path).pathExtension.lowercased()
+        if let type = linuxTypes[pathExtension] { return type }
+        if !pathExtension.isEmpty, let type = UTType(filenameExtension: pathExtension)?.preferredMIMEType { return type }
+        let head = Array(data.prefix(12))
+        func starts(_ signature: [UInt8], at offset: Int = 0) -> Bool {
+            head.count >= offset + signature.count && Array(head[offset..<offset + signature.count]) == signature
+        }
+        let signatures: [(bytes: [UInt8], offset: Int, type: String)] = [
+            ([0x89, 0x50, 0x4E, 0x47], 0, "image/png"), ([0xFF, 0xD8, 0xFF], 0, "image/jpeg"),
+            (Array("GIF8".utf8), 0, "image/gif"), (Array("WEBP".utf8), 8, "image/webp"),
+            (Array("WAVE".utf8), 8, "audio/wav"), (Array("ID3".utf8), 0, "audio/mpeg"),
+            (Array("OggS".utf8), 0, "audio/ogg"), (Array("fLaC".utf8), 0, "audio/flac"),
+            (Array("ftyp".utf8), 4, "video/mp4"), ([0x1A, 0x45, 0xDF, 0xA3], 0, "video/webm"),
+            (Array("%PDF".utf8), 0, "application/pdf"), ([0x50, 0x4B, 0x03, 0x04], 0, "application/zip"),
+        ]
+        if let match = signatures.first(where: { starts($0.bytes, at: $0.offset) }) { return match.type }
+        return !data.contains(0) && String(data: data, encoding: .utf8) != nil ? "text/plain" : "application/octet-stream"
+    }
+
+    /// Extensions macOS knows as Mac formats (`.bin` is MacBinary) or by names browsers don't use.
+    private static let linuxTypes = ["bin": "application/octet-stream", "wav": "audio/wav"]
+
+    static func tooBigToShare(_ path: String, size: Int) -> String {
+        """
+        \(path) is \(sizeText(size)), over the \(sizeText(maxShareBytes)) a shared file can be. Make it \
+        smaller, such as a lower resolution, a shorter clip or a compressed copy, and share that.
+        """
+    }
+
+    static func sizeText(_ bytes: Int) -> String {
+        if bytes == 1 { return "1 byte" }
+        if bytes < 1024 { return "\(bytes) bytes" }
+        if bytes < 1 << 20 { return "\((bytes + 512) / 1024) KB" }
+        // Up, so that a file just over a limit doesn't read as the limit.
+        let tenths = (bytes * 10 + (1 << 20) - 1) >> 20
+        return tenths % 10 == 0 ? "\(tenths / 10) MB" : "\(tenths / 10).\(tenths % 10) MB"
     }
 
     // MARK: Shared

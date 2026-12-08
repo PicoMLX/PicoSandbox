@@ -99,6 +99,7 @@ One sandbox per account, created automatically, so there are no tools to create,
 | `grep` | Searches file contents with ripgrep: pattern, path, glob, ignore case, literal, context; 100 matches by default | Allow |
 | `find` | Finds files by glob with fd; 1,000 results by default | Allow |
 | `list_files` | Lists a folder, `/` after folders, hidden entries included; 500 by default | Allow |
+| `share_file` | Sends one file, up to 25 MB, to the chat: an image as MCP image content, audio as audio, anything else as an embedded resource, each naming its `sandbox://` path. The VM copies at most 25 MB plus one byte first, so a growing or sparse file can't send more | Allow |
 | `list_checkpoints` | Lists saved versions | Allow |
 | `create_checkpoint` | Saves a version with a label. It stops the VM cleanly first. An account keeps its 10 newest; older ones go, automatic undo ones first | Ask |
 | `delete_checkpoint` | Deletes a version, freeing the space only it kept | Ask |

@@ -9,11 +9,15 @@ discovery.json that `sandbox-spike serve` writes, then checks:
 - the file tools: write_file makes folders, edit_file replaces exact text and keeps a script
   executable, grep, find and list_files look around (from the search folder, past a 1 MB line,
   through a link), read_file and run cut long output and say how to see the rest;
+- share_file sends an image as image content and other files as resources, byte for byte, up to
+  25 MB, refuses a file one byte over without leaving copies behind, and reports a missing file;
 - commands see the tools disk, when one is built;
 - first commands from three new accounts at once never run more than the app's two VMs.
 
 Usage: python3 -I scripts/mcp-smoke.py [path/to/discovery.json]
 """
+import base64
+import hashlib
 import json
 import os
 import plistlib
@@ -73,9 +77,9 @@ post({"jsonrpc": "2.0", "method": "notifications/initialized"}, session)
 
 _, _, body = post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, session)
 names = [tool["name"] for tool in body["result"]["tools"]]
-check("tools/list has the twelve tools", names == ["run", "write_file", "read_file", "edit_file", "grep", "find",
-                                                    "list_files", "list_checkpoints", "create_checkpoint",
-                                                    "delete_checkpoint", "restore_checkpoint", "reset_sandbox"], names)
+check("tools/list has the thirteen tools", names == ["run", "write_file", "read_file", "edit_file", "grep", "find",
+                                                      "list_files", "share_file", "list_checkpoints", "create_checkpoint",
+                                                      "delete_checkpoint", "restore_checkpoint", "reset_sandbox"], names)
 
 next_id = 10
 
@@ -159,6 +163,56 @@ check("grep cuts a 1 MB line in the sandbox and still shows the next match",
       not error and text.startswith("/root/long/a.txt:1: " + "x" * 500 + "…\n/root/long/a.txt:2: needle again\n"), text[-200:])
 text, error = reply("list_files", {"path": "/root/src-link"})
 check("list_files follows a link to a folder", not error and text == "deep/", text)
+
+# A 1x1 PNG, a PDF in a folder with a space, a file at the 25 MB limit and one a byte over.
+PNG = r"""import struct, zlib
+def chunk(kind, data):
+    return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+open("dot.png", "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+                           + chunk(b"IDAT", zlib.compress(b"\x00\xff\x00\x00")) + chunk(b"IEND", b""))
+"""
+reply("run", {"command": "rm -rf /root/share"})
+reply("write_file", {"path": "/root/share/my docs/report.pdf", "content": "%PDF-1.7\n%%EOF\n"})
+reply("write_file", {"path": "/root/share/png.py", "content": PNG})
+reply("run", {"command": "cd /root/share && python3 png.py && head -c 26214400 /dev/urandom > limit.bin && "
+                         "truncate -s 26214401 over.bin"})
+text, _ = reply("run", {"command": "cd /root/share && sha256sum dot.png 'my docs/report.pdf' limit.bin"})
+sums = {line.split("  ", 1)[1]: line.split()[0] for line in text.splitlines() if "  " in line}
+
+
+def shared(path):
+    result = call("share_file", {"path": path, "caption": "smoke"}, "smoke-alice")["result"]
+    return result["content"], result["isError"]
+
+
+content, error = shared("/root/share/dot.png")
+data = base64.b64decode(content[1].get("data", "")) if len(content) == 2 else b""
+check("share_file sends a PNG as image content",
+      not error and content[0]["text"].startswith("Sent dot.png (") and content[0]["text"].endswith(", image/png).")
+      and content[1]["type"] == "image" and content[1]["mimeType"] == "image/png"
+      and content[1]["_meta"]["pico.ai/uri"] == "sandbox:///root/share/dot.png"
+      and hashlib.sha256(data).hexdigest() == sums.get("dot.png"), content)
+content, error = shared("/root/share/my docs/report.pdf")
+resource = content[1].get("resource", {}) if len(content) == 2 else {}
+check("share_file sends a PDF as a resource",
+      not error and content[1]["type"] == "resource" and resource.get("mimeType") == "application/pdf"
+      and resource.get("uri") == "sandbox:///root/share/my%20docs/report.pdf"
+      and hashlib.sha256(base64.b64decode(resource.get("blob", ""))).hexdigest() == sums.get("my docs/report.pdf"),
+      str(content)[:300])
+content, error = shared("/root/share/limit.bin")
+resource = content[1].get("resource", {}) if len(content) == 2 else {}
+check("share_file sends a file of exactly 25 MB",
+      not error and content[0]["text"] == "Sent limit.bin (25 MB, application/octet-stream)."
+      and hashlib.sha256(base64.b64decode(resource.get("blob", ""))).hexdigest() == sums.get("limit.bin"),
+      str(content)[:300])
+content, error = shared("/root/share/over.bin")
+check("share_file refuses a file one byte over", error and "over the 25 MB a shared file can be" in content[0]["text"],
+      content)
+content, error = shared("/root/share/none.png")
+check("share_file reports a missing file", error and content[0]["text"].startswith("No such file: /root/share/none.png"),
+      content)
+text, error = reply("list_files", {"path": "/tmp/pico-share"})
+check("share_file leaves no copies in the sandbox", not error and text == "(empty folder)", text)
 
 reply("run", {"command": "seq 1 3000 > /root/proj/n.txt"})
 text, _ = reply("read_file", {"path": "/root/proj/n.txt"})
