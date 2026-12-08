@@ -50,6 +50,23 @@ import Testing
         #expect(content == "1\r\n2\r\nthree\r\n")
     }
 
+    @Test func overlappingMatchesCountAsMoreThanOne() {
+        do {
+            _ = try edit("aaa\n", [("aa", "b")])
+            Issue.record("an old text that matches twice, overlapping, was accepted")
+        } catch {
+            #expect("\(error)".contains("matches 2 places"))
+        }
+    }
+
+    @Test func aFileWithCRLFGetsCRLFInNewTextWhateverTheOldTextHolds() throws {
+        let (content, _) = try edit("one\r\ntwo\r\n", [("one", "1\n1.5")])
+        #expect(content == "1\r\n1.5\r\ntwo\r\n")
+        // Old text that matched LF as written is in a part of the file that uses LF.
+        let (mixed, _) = try edit("one\r\ntwo\nthree\n", [("two\nthree", "2\n3")])
+        #expect(mixed == "one\r\n2\n3\n")
+    }
+
     @Test func aByteOrderMarkStays() throws {
         let (content, _) = try edit("\u{FEFF}import os\n", [("import os", "import sys")])
         #expect(Array(content.utf8) == [0xEF, 0xBB, 0xBF] + Array("import sys\n".utf8))
@@ -109,14 +126,24 @@ import Testing
         #"{"type":"\#(type)","data":{"path":{"text":"\#(path)"},"lines":{"text":"\#(text)\n"},"line_number":\#(line)}}"#
     }
 
+    /// The event `rg --json` ends with, once it searched everything.
+    private let summary = #"{"type":"summary","data":{}}"#
+
     @Test func grepShowsMatchesAndContextWithPathsAndLineNumbers() {
         let json = [
             #"{"type":"begin","data":{"path":{"text":"/root/a.py"}}}"#,
             rg("context", "/root/a.py", 1, "import os"),
             rg("match", "/root/a.py", 2, "def main():"),
+            summary,
         ].joined(separator: "\n")
-        #expect(FileTools.grepReply(json, limit: 100, context: 1) == "/root/a.py-1- import os\n/root/a.py:2: def main():")
-        #expect(FileTools.grepReply(#"{"type":"summary","data":{}}"#, limit: 100, context: 0) == nil)
+        #expect(FileTools.grepReply(json, folder: "/root", limit: 100, context: 1) == "/root/a.py-1- import os\n/root/a.py:2: def main():")
+        #expect(FileTools.grepReply(summary, folder: "/root", limit: 100, context: 0) == nil)
+    }
+
+    @Test func grepPathsFromTheSearchFolderComeBackAbsolute() {
+        let json = [rg("match", "./src/a.ts", 3, "hit"), summary].joined(separator: "\n")
+        #expect(FileTools.grepReply(json, folder: "/root/app/", limit: 100, context: 0) == "/root/app/src/a.ts:3: hit")
+        #expect(FileTools.grepReply(json, folder: "/", limit: 100, context: 0) == "/src/a.ts:3: hit")
     }
 
     @Test func grepStopsAtTheLimitWithTheLastMatchsContext() {
@@ -124,7 +151,7 @@ import Testing
             rg("match", "/a", 1, "hit"), rg("match", "/a", 2, "hit"), rg("context", "/a", 3, "after"),
             rg("match", "/a", 9, "hit"),
         ].joined(separator: "\n")
-        #expect(FileTools.grepReply(json, limit: 2, context: 1) == """
+        #expect(FileTools.grepReply(json, folder: "/", limit: 2, context: 1) == """
             /a:1: hit
             /a:2: hit
             /a-3- after
@@ -136,9 +163,30 @@ import Testing
     @Test func grepCutsLongLinesAndReadsBase64Paths() {
         let path = Data("/root/b.txt".utf8).base64EncodedString()
         let json = #"{"type":"match","data":{"path":{"bytes":"\#(path)"},"lines":{"text":"\#(String(repeating: "y", count: 600))"},"line_number":7}}"#
-        let reply = FileTools.grepReply(json, limit: 100, context: 0) ?? ""
+            + "\n" + summary
+        let reply = FileTools.grepReply(json, folder: "/root", limit: 100, context: 0) ?? ""
         #expect(reply.hasPrefix("/root/b.txt:7: " + String(repeating: "y", count: 500) + "…"))
         #expect(reply.hasSuffix("[Some lines were cut to 500 characters. Use read_file to see whole lines]"))
+    }
+
+    @Test func grepMarksALineTheVMCutShort() {
+        // grepScript keeps a long line's first 600 bytes, which can end inside a character.
+        let json = #"{"type":"match","data":{"path":{"text":"/a.min.js"},"lines":{"text":"var a=1;\#u{FFFD}"},"line_number":1,"cut":true}}"#
+            + "\n" + summary
+        #expect(FileTools.grepReply(json, folder: "/", limit: 100, context: 0) == """
+            /a.min.js:1: var a=1;…
+
+            [Some lines were cut to 500 characters. Use read_file to see whole lines]
+            """)
+    }
+
+    @Test func grepSaysWhenTheSearchStoppedBeforeTheEnd() {
+        // The 1 MB cut or the time limit stops ripgrep before its summary.
+        let stopped = "[The search stopped before the end, so more matches may be missing. Use a narrower path, glob or pattern]"
+        let json = [rg("match", "/a", 1, "hit"), #"{"type":"match","data":{"path":{"te"#].joined(separator: "\n")
+        #expect(FileTools.grepReply(json, folder: "/", limit: 100, context: 0) == "/a:1: hit\n\n" + stopped)
+        let nothing = #"{"type":"begin","data":{"path":{"text":"/a"}}}"# + "\n" + #"{"type":"match","da"#
+        #expect(FileTools.grepReply(nothing, folder: "/", limit: 100, context: 0) == "No matches before the search stopped.\n\n" + stopped)
     }
 
     // MARK: find

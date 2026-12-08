@@ -7,8 +7,8 @@ discovery.json that `sandbox-spike serve` writes, then checks:
 - two accounts each get their own sandbox: alice's file isn't visible to bob;
 - the run tool reports exit codes and time limits, and leaves nothing running past them;
 - the file tools: write_file makes folders, edit_file replaces exact text and keeps a script
-  executable, grep, find and list_files look around, read_file and run cut long output and say
-  how to see the rest;
+  executable, grep, find and list_files look around (from the search folder, past a 1 MB line,
+  through a link), read_file and run cut long output and say how to see the rest;
 - commands see the tools disk, when one is built;
 - first commands from three new accounts at once never run more than the app's two VMs.
 
@@ -119,7 +119,7 @@ def reply(tool, arguments, user="smoke-alice"):
     return result["content"][0]["text"], result["isError"]
 
 
-call("run", {"command": "rm -rf /root/proj /tmp/pico-run"}, "smoke-alice")
+call("run", {"command": "rm -rf /root/proj /root/long /root/src-link /tmp/pico-run"}, "smoke-alice")
 _, error = reply("write_file", {"path": "/root/proj/src/deep/a.py", "content": "print('a')\n"})
 text, _ = reply("read_file", {"path": "/root/proj/src/deep/a.py"})
 check("write_file makes the folders a path needs", not error and text == "print('a')\n", text)
@@ -149,6 +149,16 @@ text, error = reply("find", {"pattern": "src/**/*.py", "path": "/root/proj"})
 check("find matches a path from the search folder", not error and text == "/root/proj/src/deep/a.py", text)
 text, error = reply("list_files", {"path": "/root/proj"})
 check("list_files lists a folder, hidden entries too", not error and text == ".git/\nrun.sh\nsrc/", text)
+text, error = reply("grep", {"pattern": "print", "path": "/root/proj/src", "glob": "deep/*.py"})
+check("a grep glob with a slash starts at the search folder",
+      not error and text == "/root/proj/src/deep/a.py:1: print('a')", text)
+reply("run", {"command": "mkdir -p /root/long && ln -sfn /root/proj/src /root/src-link && "
+                         "{ head -c 1100000 /dev/zero | tr '\\0' x; echo ' needle'; echo 'needle again'; } > /root/long/a.txt"})
+text, error = reply("grep", {"pattern": "needle", "path": "/root/long"})
+check("grep cuts a 1 MB line in the sandbox and still shows the next match",
+      not error and text.startswith("/root/long/a.txt:1: " + "x" * 500 + "…\n/root/long/a.txt:2: needle again\n"), text[-200:])
+text, error = reply("list_files", {"path": "/root/src-link"})
+check("list_files follows a link to a folder", not error and text == "deep/", text)
 
 reply("run", {"command": "seq 1 3000 > /root/proj/n.txt"})
 text, _ = reply("read_file", {"path": "/root/proj/n.txt"})

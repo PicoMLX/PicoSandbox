@@ -49,9 +49,11 @@ enum FileTools {
     }
 
     /// Applies `edits` to a file's text. Each old text must match exactly one place in the
-    /// original, and no two may overlap: all are matched against the original, not one after
-    /// another. In a file with CRLF line endings, an old text written with LF also matches, and
-    /// its new text gets CRLF. Returns the new text and a reply with a line diff of each change.
+    /// original, counting matches that overlap, and no two edits may overlap: all are matched
+    /// against the original, not one after another. In a file with CRLF line endings, an old text
+    /// written with LF also matches, and line breaks in the new text become CRLF, unless the old
+    /// text matched LF line breaks as written. Returns the new text and a reply with a line diff
+    /// of each change.
     static func apply(_ edits: [Edit], to content: String, path: String) throws -> (content: String, reply: String) {
         let original = Array(content.utf8)
         let usesCRLF = find([13, 10], in: original) != nil
@@ -65,9 +67,9 @@ enum FileTools {
             var start = find(old, in: original)
             if start == nil, usesCRLF, old.contains(10) {
                 old = withCRLF(old)
-                new = withCRLF(new)
                 start = find(old, in: original)
             }
+            if usesCRLF, withCRLF(old) == old { new = withCRLF(new) }
             guard let start else {
                 throw SpikeError("""
                     Could not find \(label(index)) in \(path). It must match the file exactly, \
@@ -140,7 +142,7 @@ enum FileTools {
         var start = 0
         while let index = find(needle, in: haystack, from: start) {
             count += 1
-            start = index + needle.count
+            start = index + 1
         }
         return count
     }
@@ -219,15 +221,39 @@ enum FileTools {
             var path: Text?
             var lines: Text?
             var line_number: Int?
+            /// Set by `grepScript` when it kept only the line's start.
+            var cut: Bool?
         }
         var type: String
         var data: Payload?
     }
 
-    /// `grep`'s reply from `rg --json` output: `path:line: text` for a match and `path-line- text`
-    /// for context, up to `limit` matches with the context after the last one. Nil when nothing
-    /// matched.
-    static func grepReply(_ json: String, limit: Int, context: Int) -> String? {
+    /// Runs `rg` with the arguments after `$1` on `$1`. In a folder it searches `.` from there, so
+    /// that a glob with a slash, such as `src/**/*.ts`, starts at the folder, as `find`'s does.
+    /// awk shortens an event over 2,000 bytes to the first 600 bytes of its line, without cutting
+    /// a JSON escape, and marks it `"cut":true`, so that one long line can't use up the 1 MB.
+    static let grepScript = #"""
+        p=$1; shift
+        [ -d "$p" ] && cd "$p" && p=.
+        rg "$@" "$p" | awk '
+        length($0) > 2000 && (i = index($0, "\"lines\":{\"")) && (j = index($0, "\"line_number\":")) > i &&
+            match(substr($0, j), /^"line_number":[0-9]+/) {
+            i += substr($0, i + 10, 4) == "text" ? 17 : 18
+            cut = j - 3 - i > 600
+            t = substr($0, i, cut ? 600 : j - 3 - i)
+            if (cut) {
+                for (n = length(t) - 4; n <= length(t); n++) if (substr(t, n, 1) == "\\") t = substr(t, 1, n - 1)
+                sub(/\\+$/, "", t)
+            }
+            $0 = substr($0, 1, i - 1) t "\"}," substr($0, j, RLENGTH) (cut ? ",\"cut\":true" : "") "}}"
+        }
+        { print }' | head -c 1000000
+        """#
+
+    /// `grep`'s reply from `grepScript`'s output: `path:line: text` for a match and
+    /// `path-line- text` for context, up to `limit` matches with the context after the last one.
+    /// Paths that start with `./` are in `folder`. Nil when nothing matched and ripgrep finished.
+    static func grepReply(_ json: String, folder: String, limit: Int, context: Int) -> String? {
         var lines: [String] = []
         var matches = 0
         var moreMatches = false
@@ -235,14 +261,22 @@ enum FileTools {
         var lastFile: String?
         var contextEnd = 0
         let decoder = JSONDecoder()
-        for line in json.split(separator: "\n") {
+        var root = folder
+        while root.hasSuffix("/") { root.removeLast() }
+        let events = json.split(separator: "\n")
+        for line in events {
             guard let event = try? decoder.decode(RipgrepEvent.self, from: Data(line.utf8)),
                   event.type == "match" || event.type == "context",
-                  let data = event.data, let path = data.path?.string, let number = data.line_number else { continue }
+                  let data = event.data, var path = data.path?.string, let number = data.line_number else { continue }
+            if path.hasPrefix("./") { path = root + path.dropFirst() }
             func show(asMatch: Bool) {
                 var text = data.lines?.string ?? ""
                 while text.hasSuffix("\n") || text.hasSuffix("\r") { text.removeLast() }
-                if text.count > maxGrepLineLength {
+                if data.cut == true {
+                    // The cut can split a character, which decodes as U+FFFD.
+                    while text.hasSuffix("\u{FFFD}") { text.removeLast() }
+                }
+                if data.cut == true || text.count > maxGrepLineLength {
                     text = String(text.prefix(maxGrepLineLength)) + "…"
                     cutLines = true
                 }
@@ -265,9 +299,13 @@ enum FileTools {
             if isMatch { moreMatches = true }
             if moreMatches, !(inWindow && number < contextEnd) { break }
         }
-        guard matches > 0 else { return nil }
+        // ripgrep ends with a summary, unless the 1 MB cut or the time limit stopped it.
+        let finished = events.last.flatMap { try? decoder.decode(RipgrepEvent.self, from: Data($0.utf8)) }?.type == "summary"
+        let stopped = "The search stopped before the end, so more matches may be missing. Use a narrower path, glob or pattern"
+        guard matches > 0 else { return finished || events.isEmpty ? nil : "No matches before the search stopped.\n\n[\(stopped)]" }
         var notes: [String] = []
         if moreMatches { notes.append("\(limit) matches limit reached. Use limit=\(limit * 2) for more, or a narrower pattern") }
+        if !moreMatches, !finished { notes.append(stopped) }
         if cutLines { notes.append("Some lines were cut to \(maxGrepLineLength) characters. Use read_file to see whole lines") }
         return withinLimits(lines, notes: notes)
     }
@@ -309,11 +347,11 @@ enum FileTools {
     // MARK: list_files
 
     /// Prints a folder's entries as `name<TAB>type`, sorted ignoring case, at most `$2` of them;
-    /// `type` is `d` for a folder, following links.
+    /// `type` is `d` for a folder, following links. `-H` lists the folder a link at `$1` points to.
     static let listScript = """
         [ -e "$1" ] || { echo "No such file or folder: $1" >&2; exit 1; }
         [ -d "$1" ] || { echo "Not a folder: $1" >&2; exit 1; }
-        find "$1" -mindepth 1 -maxdepth 1 -printf '%f\\t%Y\\n' | LC_ALL=C sort -f | head -n "$2"
+        find -H "$1" -mindepth 1 -maxdepth 1 -printf '%f\\t%Y\\n' | LC_ALL=C sort -f | head -n "$2"
         """
 
     /// `list_files`'s reply from `listScript`'s output, which lists at most `limit + 1` entries.

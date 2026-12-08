@@ -123,10 +123,10 @@ enum SandboxTools {
             // head stops ripgrep early on a large tree; the host keeps at most 1 MiB anyway.
             let result = try await pool.run(
                 account,
-                arguments: ["/bin/sh", "-c", "rg \"$@\" | head -c 1000000", "pico-grep"] + options + ["--", pattern, path],
+                arguments: ["/bin/sh", "-c", FileTools.grepScript, "pico-grep", path] + options + ["--", pattern],
                 workingDirectory: "/root",
                 timeoutSeconds: 60)
-            if let reply = FileTools.grepReply(result.stdout, limit: limit, context: context) { return reply }
+            if let reply = FileTools.grepReply(result.stdout, folder: path, limit: limit, context: context) { return reply }
             let errors = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             guard errors.isEmpty else { throw SpikeError(errors) }
             return "No matches found."
