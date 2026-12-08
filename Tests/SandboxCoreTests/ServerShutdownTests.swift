@@ -9,6 +9,22 @@ import Testing
 /// graceful shutdown waited for that stream to end, and the sandboxes only stop after the
 /// server does, so quitting Pico Sandbox stalled while Pico was connected.
 @Suite struct ServerShutdownTests {
+    @Test func updateRestartClosesAdmissionWithoutInterruptingActiveCalls() {
+        let activity = SandboxToolActivity()
+        #expect(activity.beginCall())
+        #expect(!activity.prepareForUpdate())
+        #expect(activity.beginCall())
+        activity.endCall()
+        #expect(!activity.prepareForUpdate())
+        activity.endCall()
+        #expect(activity.prepareForUpdate())
+        #expect(!activity.beginCall())
+        activity.resumeAfterUpdateAttempt()
+        #expect(activity.beginCall())
+        #expect(activity.prepareForUpdate(interruptActiveCalls: true))
+        #expect(!activity.beginCall())
+        activity.endCall()
+    }
 
     @Test func cancellingTheServerEndsAnOpenEventStream() async throws {
         let port = try freePort()
