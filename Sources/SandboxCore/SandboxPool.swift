@@ -102,7 +102,19 @@ actor SandboxPool {
 
     /// Checkpoints aren't mounted, so deleting one doesn't stop the VM.
     func deleteCheckpoint(_ account: Account, id: String) async throws {
-        try await withAccount(account) { try self.host.accountDisk(account).deleteCheckpoint(id: id) }
+        try await withAccount(account) {
+            // A stop the free-space check started; its outcome decides who holds the lock.
+            await self.stopping[account.name]?.value
+            let disk = self.host.accountDisk(account)
+            // A running or stuck VM holds the account's lock, and booted after `recover()`.
+            // Otherwise take the lock, so the command-line tool isn't restoring from this
+            // checkpoint meanwhile, and finish an interrupted restore that may still need it.
+            let lock = self.running[account.name] == nil && self.stuck[account.name] == nil
+                ? try disk.tryLock() : nil
+            defer { try? lock?.close() }
+            if lock != nil, let recovered = try disk.recover() { log("[\(account.name)] \(recovered)") }
+            try disk.deleteCheckpoint(id: id)
+        }
     }
 
     /// Checkpoints, restores and resets need the VM stopped, so the disk is
@@ -352,13 +364,16 @@ final class AccountQueue: Sendable {
         guard let id else { return }
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                // Checked under the lock: if the cancel handler ran first, it found nothing to remove.
-                let cancelled = state.withLock { state in
-                    if Task.isCancelled { return true }
+                // Both checked under the lock that queues the call: if the cancel handler ran
+                // first, it found nothing to remove, and if the turn was released since the
+                // check above, that release found nobody waiting and freed it.
+                let outcome: Result<Void, any Error>? = state.withLock { state in
+                    if Task.isCancelled { return .failure(CancellationError()) }
+                    if state.busy.insert(name).inserted { return .success(()) }
                     state.waiting[name, default: []].append(Waiter(id: id, continuation: continuation))
-                    return false
+                    return nil
                 }
-                if cancelled { continuation.resume(throwing: CancellationError()) }
+                if let outcome { continuation.resume(with: outcome) }
             }
         } onCancel: {
             let waiter: Waiter? = state.withLock { state in

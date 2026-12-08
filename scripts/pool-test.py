@@ -8,8 +8,11 @@ free): `cp -c -R ~/Library/Application\\ Support/PicoSandbox/{kernels,store} <ro
 - stop-failure: when a VM fails to stop, its disk stays locked; checkpoints and boots are refused.
 - free-space: below the free-space floor, sandboxes don't boot, and a running one that writes
   past it is stopped. Writes about 4 GB into the data folder, then deletes that account.
+- delete-checkpoint: deleting a checkpoint waits for the command-line tool's lock, and first
+  finishes a restore from it that a crash interrupted. Deletes its account afterwards.
 
-Usage: python3 -I scripts/pool-test.py <sandbox-spike> <data-folder> [cancel|stop-failure|free-space ...]
+Usage: python3 -I scripts/pool-test.py <sandbox-spike> <data-folder>
+           [cancel|stop-failure|free-space|delete-checkpoint ...]
 """
 import fcntl
 import json
@@ -24,7 +27,7 @@ import urllib.error
 import urllib.request
 
 BIN, ROOT = sys.argv[1], os.path.abspath(sys.argv[2])
-TESTS = sys.argv[3:] or ["cancel", "stop-failure", "free-space"]
+TESTS = sys.argv[3:] or ["cancel", "stop-failure", "free-space", "delete-checkpoint"]
 PORT = 7449
 failures = 0
 
@@ -180,8 +183,52 @@ def test_free_space():
             shutil.rmtree(os.path.join(ROOT, "accounts", account))
 
 
+def test_delete_checkpoint():
+    user = f"pool-delete-{int(time.time())}"
+    before = account_folders()
+    server = Server()
+    try:
+        server.call("run", {"command": "echo one > /root/state"}, user)
+        text, error = server.call("create_checkpoint", {"label": "one"}, user)
+        check("a checkpoint is saved", not error, text)
+        # Synced: `serve` exits on SIGINT without stopping its VMs.
+        server.call("run", {"command": "echo two > /root/state && sync"}, user)
+    finally:
+        server.stop()
+    (account,) = account_folders() - before
+    folder = os.path.join(ROOT, "accounts", account)
+    (checkpoint,) = [name[:-5] for name in os.listdir(os.path.join(folder, "checkpoints")) if name.endswith("-one.ext4")]
+    try:
+        server = Server()
+        try:
+            # The command-line tool holds the lock, as it does while it restores from a checkpoint.
+            with open(os.path.join(folder, "lock"), "a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                text, error = server.call("delete_checkpoint", {"checkpoint": checkpoint}, user)
+            check("deleting waits for the command-line tool's lock", error and "another process" in text, text)
+            check("and keeps the checkpoint", os.path.exists(os.path.join(folder, "checkpoints", checkpoint + ".ext4")))
+        finally:
+            server.stop()
+
+        # A restore from that checkpoint that dies after saving its undo checkpoint.
+        subprocess.run([BIN, "restore", "--root", ROOT, "--account", account, "--checkpoint", checkpoint,
+                        "--crash-after", "undo"], capture_output=True)
+        check("an interrupted restore is pending", os.path.exists(os.path.join(folder, "restore.journal")))
+        server = Server()
+        try:
+            text, error = server.call("delete_checkpoint", {"checkpoint": checkpoint}, user)
+            check("the checkpoint is deleted", not error, text)
+            text, error = server.call("run", {"command": "cat /root/state"}, user)
+            check("the account still boots, with the restore finished", not error and text.startswith("one"), text)
+        finally:
+            server.stop()
+    finally:
+        shutil.rmtree(folder)
+
+
 for name in TESTS:
     print(f"== {name}", flush=True)
-    {"cancel": test_cancel, "stop-failure": test_stop_failure, "free-space": test_free_space}[name]()
+    {"cancel": test_cancel, "stop-failure": test_stop_failure, "free-space": test_free_space,
+     "delete-checkpoint": test_delete_checkpoint}[name]()
 print(f"{failures} failed" if failures else "all passed")
 sys.exit(1 if failures else 0)

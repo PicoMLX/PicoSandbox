@@ -1,3 +1,4 @@
+import Synchronization
 import Testing
 @testable import SandboxCore
 
@@ -74,6 +75,29 @@ import Testing
         queue.release("a")
         for waiter in waiters { try await waiter.value }
         #expect(await order.values == [1, 2, 3])
+    }
+
+    /// A call that queues just as the turn is released must still get it. `acquire` used to
+    /// check the turn and join the queue under two separate locks; a release between them
+    /// found nobody waiting and freed the turn, and the call then waited for good.
+    @Test func aCallQueuingDuringAReleaseStillGetsTheTurn() async throws {
+        let queue = AccountQueue()
+        for _ in 0..<20_000 {
+            #expect(queue.tryAcquire("a"))
+            let started = Atomic(false)
+            let waiter = Task.detached {
+                started.store(true, ordering: .releasing)
+                try await queue.acquire("a")
+            }
+            // Release while the waiter is inside `acquire`, to hit the window.
+            while !started.load(ordering: .acquiring) {}
+            queue.release("a")
+            guard await finishes(waiter, within: .seconds(5)) else {
+                Issue.record("a call waited for a turn nobody held")
+                return
+            }
+            queue.release("a")
+        }
     }
 }
 
