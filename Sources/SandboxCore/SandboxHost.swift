@@ -32,6 +32,32 @@ struct SandboxHost {
     /// The provisioned base that new and reset sandboxes start from (`bases/<name>.ext4`, made by
     /// `provision`). Until it's built, they start from the plain image.
     var baseName: String? = "tools"
+    /// For `scripts/stop-failure-test.sh` only: the pool's VM stops fail and leave the VM running.
+    var simulateStopFailure = false
+    /// The free space the Mac keeps for everything else, in bytes. Account disks are sparse and
+    /// can grow to 64 GiB each, so below this sandboxes don't start, checkpoints aren't taken,
+    /// and running sandboxes are stopped.
+    var freeSpaceFloor: Int64 = 10_000_000_000
+
+    /// The free space on the volume that holds the data folder, counting what macOS can purge.
+    func availableSpace() -> Int64? {
+        // A URL caches the resource values it reads, so `root` would report the same free
+        // space forever. A new URL reads it again.
+        try? URL(filePath: root.path(percentEncoded: false))
+            .resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            .volumeAvailableCapacityForImportantUsage
+    }
+
+    /// Throws when the volume that holds the data folder has less than `freeSpaceFloor` free.
+    func requireFreeSpace() throws {
+        guard let available = availableSpace() else { return }  // unknown: don't block
+        guard available >= freeSpaceFloor else {
+            throw SpikeError("""
+                This Mac has less than \(freeSpaceFloor / 1_000_000_000) GB free, so sandboxes are stopped \
+                and can't save checkpoints. Free up space on the Mac, or delete old checkpoints.
+                """)
+        }
+    }
 
     var store: URL { root.appending(path: "store") }
     var basesDirectory: URL { store.appending(path: "bases") }

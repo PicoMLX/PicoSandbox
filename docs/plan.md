@@ -96,7 +96,8 @@ One sandbox per account, created automatically, so there are no tools to create,
 | `write_file` | Writes text to a path in the sandbox | Ask |
 | `read_file` | Reads a file, with offset and limit | Allow |
 | `list_checkpoints` | Lists saved versions | Allow |
-| `create_checkpoint` | Saves a version with a label. It stops the VM cleanly first | Ask |
+| `create_checkpoint` | Saves a version with a label. It stops the VM cleanly first. An account keeps its 10 newest; older ones go, automatic undo ones first | Ask |
+| `delete_checkpoint` | Deletes a version, freeing the space only it kept | Ask |
 | `restore_checkpoint` | Goes back to a version; undoable | Ask |
 | `reset_sandbox` | Starts fresh from the base image; the old disk stays as a checkpoint | Ask |
 

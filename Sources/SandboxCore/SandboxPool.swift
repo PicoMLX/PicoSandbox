@@ -1,10 +1,11 @@
 import Containerization
 import Foundation
+import Synchronization
 
 /// The running sandboxes, one per account, for the MCP server.
 ///
 /// - Operations on one account run one at a time; different accounts run in
-///   parallel.
+///   parallel. A call that's cancelled while it waits its turn never starts.
 /// - A sandbox boots on its account's first command and shuts down after
 ///   `idleTimeout` without one. The benchmarks put a cold boot at about 0.3 s
 ///   and show that only shutdown gives memory back, so idle sandboxes stop soon.
@@ -14,6 +15,9 @@ import Foundation
 ///   least recently used idle one; when all are busy or booting, the call fails.
 /// - While a VM runs, the server holds its account's lock, so the command-line
 ///   tool can't restore or reset the disk underneath it.
+/// - A VM that fails to stop may still have its disk mounted. Its account keeps
+///   the lock and its slot until the app quits, which ends the VM, and refuses
+///   boots, checkpoints, restores and resets until then.
 actor SandboxPool {
     let host: SandboxHost
     let idleTimeout: Duration
@@ -45,8 +49,19 @@ actor SandboxPool {
     /// so it counts toward `maxRunning` too. Each shutdown removes its own entry before it
     /// finishes, so whoever awaits it sees the slot free.
     private var stopping: [String: Task<Void, Never>] = [:]
-    private var busy: Set<String> = []
-    private var waiting: [String: [CheckedContinuation<Void, Never>]] = [:]
+    /// Accounts whose VM failed to stop, with the account lock that's kept for them. The VM
+    /// may still be running with the disk mounted, so a second VM, a checkpoint or a restore
+    /// could corrupt it. Each counts toward `maxRunning`, since it may still hold its memory.
+    private var stuck: [String: FileHandle] = [:]
+    private let queue = AccountQueue()
+    /// Checks the Mac's free space while any sandbox runs; see `watchFreeSpace`.
+    private var spaceWatch: Task<Void, Never>?
+    static let spaceCheckInterval = Duration.seconds(5)
+
+    static let stuckMessage = """
+        This sandbox's computer didn't shut down cleanly, so its disk is locked to keep it safe. \
+        Quit and reopen Pico Sandbox to use it again.
+        """
 
     init(host: SandboxHost, idleTimeout: Duration, maxRunning: Int) async throws {
         let (manager, image, base) = try await host.prepare()
@@ -85,11 +100,20 @@ actor SandboxPool {
         try await withAccount(account) { try self.host.accountDisk(account).list() }
     }
 
+    /// Checkpoints aren't mounted, so deleting one doesn't stop the VM.
+    func deleteCheckpoint(_ account: Account, id: String) async throws {
+        try await withAccount(account) { try self.host.accountDisk(account).deleteCheckpoint(id: id) }
+    }
+
     /// Checkpoints, restores and resets need the VM stopped, so the disk is
     /// cleanly unmounted.
     func withStoppedDisk<T: Sendable>(_ account: Account, _ body: @Sendable (AccountDisk) throws -> T) async throws -> T {
         try await withAccount(account) {
             await self.shutDown(account.name)
+            if self.stuck[account.name] != nil { throw SpikeError(Self.stuckMessage) }
+            // The last point before the disk changes. A call cancelled meanwhile only stopped
+            // the VM, which boots again on the next command.
+            try Task.checkCancellation()
             let disk = self.host.accountDisk(account)
             let lock = try disk.tryLock()
             defer { try? lock.close() }
@@ -106,6 +130,8 @@ actor SandboxPool {
 
     /// Stops every running VM, and waits for shutdowns that other callers started.
     func shutDownAll() async {
+        spaceWatch?.cancel()
+        spaceWatch = nil
         for timer in idleTimers.values { timer.cancel() }
         idleTimers.removeAll()
         for name in Array(running.keys) { await shutDown(name) }
@@ -127,12 +153,32 @@ actor SandboxPool {
 
     private func stopIfIdle(_ name: String) async {
         // A sandbox in use now gets a new timer when its operation ends.
-        guard let entry = running[name], !busy.contains(name),
-              ContinuousClock.now - entry.lastUsed >= idleTimeout else { return }
-        busy.insert(name)
+        guard let entry = running[name], ContinuousClock.now - entry.lastUsed >= idleTimeout,
+              queue.tryAcquire(name) else { return }
         await shutDown(name)
-        release(name)
-        log("[\(name)] shut down after \(idleTimeout) idle")
+        queue.release(name)
+        if stuck[name] == nil { log("[\(name)] shut down after \(idleTimeout) idle") }
+    }
+
+    /// While any sandbox runs, checks the Mac's free space every `spaceCheckInterval`, and stops
+    /// every running sandbox when it's below `SandboxHost.freeSpaceFloor`: a command can write
+    /// until its disk reaches 64 GiB, and those blocks come out of the Mac's own free space.
+    /// With no sandbox running there's nothing to check, so the task ends.
+    private func watchFreeSpace() {
+        guard spaceWatch == nil else { return }
+        spaceWatch = Task {
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: Self.spaceCheckInterval) } catch { return }
+                guard !running.isEmpty || !starting.isEmpty else { break }
+                do {
+                    try host.requireFreeSpace()
+                } catch {
+                    log("low on free space: stopping \(running.count) sandboxes")
+                    for name in Array(running.keys) { await shutDown(name) }
+                }
+            }
+            spaceWatch = nil
+        }
     }
 
     /// The account's running VM, booted if needed.
@@ -142,12 +188,15 @@ actor SandboxPool {
             running[account.name] = entry
             return entry
         }
+        if stuck[account.name] != nil { throw SpikeError(Self.stuckMessage) }
+        try host.requireFreeSpace()
         try await reserveSlot(for: account.name)
         defer { starting.remove(account.name) }
         let disk = host.accountDisk(account)
         let lock = try disk.tryLock()
         var proxy: EgressProxy?
-        var container: LinuxContainer?
+        // Set once the VM exists. If `create()` fails, Containerization stops the VM itself.
+        var created: LinuxContainer?
         do {
             if let recovered = try disk.recover() { log("[\(account.name)] \(recovered)") }
             if !FileManager.default.fileExists(atPath: disk.disk.path) {
@@ -160,40 +209,61 @@ actor SandboxPool {
             var manager = self.manager
             let booting = try await host.makeContainer(
                 account: account, disk: disk.disk, manager: &manager, image: image, proxy: proxy)
-            container = booting
             try await booting.create()
+            created = booting
             try await booting.start()
             if proxy != nil { try await EgressProxy.startGuestForwarder(in: booting) }
             let entry = Running(
                 container: booting, lock: lock, proxy: proxy,
                 environment: await host.commandEnvironment(in: booting), lastUsed: .now)
             running[account.name] = entry
+            watchFreeSpace()
             log("[\(account.name)] booted in \(ContinuousClock.now - start)\(proxy == nil ? "" : " with the filtered network")")
             return entry
         } catch {
             // A VM that got partway up isn't in `running`, so nothing else would stop it. Stop
             // it before giving up the lock, so a checkpoint or restore finds the disk unmounted.
-            if let container { try? await container.stop() }
             proxy?.stop()
+            if let created {
+                do {
+                    try await stopVM(created)
+                } catch let stopError {
+                    log("[\(account.name)] stop failed after a failed boot: \(stopError); disk stays locked")
+                    stuck[account.name] = lock
+                    throw error
+                }
+            }
             try? lock.close()
             throw error
         }
+    }
+
+    /// Stops a VM, or fails as if it couldn't when `SandboxHost.simulateStopFailure` is set, for
+    /// the regression test. The simulated failure leaves the VM running with its disk mounted.
+    private func stopVM(_ container: LinuxContainer) async throws {
+        if host.simulateStopFailure { throw SpikeError("simulated stop failure") }
+        try await container.stop()
     }
 
     /// Makes room for one more VM and counts `name` as booting. Running, booting and stopping
     /// VMs all count. The last check and the reservation happen without a suspension between
     /// them, so concurrent boots can't both take the last slot.
     private func reserveSlot(for name: String) async throws {
-        while running.count + starting.count + stopping.count >= maxRunning {
-            if let victim = running.filter({ !busy.contains($0.key) }).min(by: { $0.value.lastUsed < $1.value.lastUsed }) {
-                let victimName = victim.key
-                busy.insert(victimName)
+        while running.count + starting.count + stopping.count + stuck.count >= maxRunning {
+            // The least recently used idle one; `tryAcquire` takes it, so no call starts on it.
+            let byAge = running.sorted { $0.value.lastUsed < $1.value.lastUsed }.map(\.key)
+            if let victimName = byAge.first(where: { queue.tryAcquire($0) }) {
                 await shutDown(victimName)
-                release(victimName)
-                log("[\(victimName)] shut down to make room")
+                queue.release(victimName)
+                if stuck[victimName] == nil { log("[\(victimName)] shut down to make room") }
             } else if let stop = stopping.values.first {
                 // A VM is on its way down; its slot frees when it has stopped.
                 await stop.value
+            } else if !stuck.isEmpty {
+                throw SpikeError("""
+                    \(stuck.count) of the \(maxRunning) sandbox slots are held by computers that didn't \
+                    shut down cleanly, and the rest are busy. Quit and reopen Pico Sandbox to free them.
+                    """)
             } else {
                 throw SpikeError("All \(maxRunning) sandboxes are busy. Try again in a moment.")
             }
@@ -201,6 +271,8 @@ actor SandboxPool {
         starting.insert(name)
     }
 
+    /// Stops `name`'s VM. If the stop fails, the account goes into `stuck`: it keeps its lock and
+    /// its slot, since the VM may still have the disk mounted.
     private func shutDown(_ name: String) async {
         guard let entry = running.removeValue(forKey: name) else {
             // Someone else is stopping it; wait for them.
@@ -211,13 +283,15 @@ actor SandboxPool {
         // Isolated to the pool, so it can't start before `stopping` holds it, and it gives
         // the slot back before anyone awaiting it resumes.
         let stop = Task {
+            // The network goes either way: a VM that didn't stop must not reach out.
+            defer { entry.proxy?.stop() }
             do {
-                try await entry.container.stop()
+                try await self.stopVM(entry.container)
+                try? entry.lock.close()
             } catch {
-                log("[\(name)] stop failed: \(error)")
+                log("[\(name)] stop failed: \(error); its disk stays locked until Pico Sandbox restarts")
+                self.stuck[name] = entry.lock
             }
-            entry.proxy?.stop()
-            try? entry.lock.close()
             self.stopping[name] = nil
         }
         stopping[name] = stop
@@ -226,36 +300,96 @@ actor SandboxPool {
 
     // MARK: One operation per account at a time
 
+    /// Runs `body` with the account to itself. Throws `CancellationError` without running `body`
+    /// if the call is cancelled before its turn comes.
     private func withAccount<T: Sendable>(_ account: Account, _ body: () async throws -> T) async throws -> T {
-        await acquire(account.name)
+        try await queue.acquire(account.name)
         defer {
             if var entry = running[account.name] {
                 entry.lastUsed = .now
                 running[account.name] = entry
             }
             restartIdleTimer(account.name)
-            release(account.name)
+            queue.release(account.name)
         }
+        // The turn can be handed over just as the call is cancelled.
+        try Task.checkCancellation()
         return try await body()
     }
+}
 
-    private func acquire(_ name: String) async {
-        guard busy.contains(name) else {
-            busy.insert(name)
-            return
-        }
-        // release() hands the account straight to the next waiter.
-        await withCheckedContinuation { waiting[name, default: []].append($0) }
+/// Who has each account's turn, and who waits for it, in arrival order.
+///
+/// A lock rather than actor state, so the pool can take an idle account with `tryAcquire`
+/// in the same step as it checks it, and so the queue can be tested without VMs.
+final class AccountQueue: Sendable {
+    private struct Waiter {
+        let id: UInt64
+        let continuation: CheckedContinuation<Void, any Error>
     }
 
-    private func release(_ name: String) {
-        if var queue = waiting[name], !queue.isEmpty {
-            let next = queue.removeFirst()
-            waiting[name] = queue.isEmpty ? nil : queue
-            next.resume()
-        } else {
-            busy.remove(name)
+    private struct State {
+        var busy: Set<String> = []
+        var waiting: [String: [Waiter]] = [:]
+        var nextID: UInt64 = 0
+    }
+
+    private let state = Mutex(State())
+
+    /// Takes `name`'s turn if nobody has it.
+    func tryAcquire(_ name: String) -> Bool {
+        state.withLock { $0.busy.insert(name).inserted }
+    }
+
+    /// Waits for `name`'s turn. A task cancelled while it waits leaves the queue and throws
+    /// `CancellationError` without the turn; `release` then skips it.
+    func acquire(_ name: String) async throws {
+        let id: UInt64? = state.withLock { state in
+            if state.busy.insert(name).inserted { return nil }
+            state.nextID += 1
+            return state.nextID
         }
+        guard let id else { return }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                // Checked under the lock: if the cancel handler ran first, it found nothing to remove.
+                let cancelled = state.withLock { state in
+                    if Task.isCancelled { return true }
+                    state.waiting[name, default: []].append(Waiter(id: id, continuation: continuation))
+                    return false
+                }
+                if cancelled { continuation.resume(throwing: CancellationError()) }
+            }
+        } onCancel: {
+            let waiter: Waiter? = state.withLock { state in
+                guard var queue = state.waiting[name], let index = queue.firstIndex(where: { $0.id == id }) else {
+                    return nil  // not queued yet, or already handed the turn
+                }
+                let waiter = queue.remove(at: index)
+                state.waiting[name] = queue.isEmpty ? nil : queue
+                return waiter
+            }
+            waiter?.continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    /// How many calls wait for `name`'s turn, so tests can tell when a call has queued.
+    func waitingCount(_ name: String) -> Int {
+        state.withLock { $0.waiting[name]?.count ?? 0 }
+    }
+
+    /// Hands `name`'s turn to the next waiter, or frees it.
+    func release(_ name: String) {
+        let next: Waiter? = state.withLock { state in
+            guard var queue = state.waiting[name], !queue.isEmpty else {
+                state.busy.remove(name)
+                return nil
+            }
+            let next = queue.removeFirst()
+            state.waiting[name] = queue.isEmpty ? nil : queue
+            return next
+        }
+        next?.continuation.resume()
     }
 }
 

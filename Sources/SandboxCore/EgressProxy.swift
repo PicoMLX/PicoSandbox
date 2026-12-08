@@ -78,9 +78,13 @@ public struct NetworkPolicy: Codable, Sendable, Equatable {
 ///
 /// - HTTPS goes through `CONNECT host:443`; the proxy never sees inside TLS.
 /// - Plain HTTP (`GET http://host/…`) is forwarded on port 80, one request per connection.
-/// - The proxy resolves names itself, checks every resolved address with `isAllowed`, and
-///   connects to the address it checked, so a name can't be pointed somewhere else between
-///   the check and the connection.
+/// - The proxy resolves names itself, checks every resolved address with `isAllowed` and
+///   `routesToInternet`, and connects to the address it checked, so a name can't be pointed
+///   somewhere else between the check and the connection.
+/// - A public address can still belong to a device on one of the Mac's networks (a LAN with
+///   public IPv6 addresses) or to a range a VPN routes into its tunnel. `routesToInternet`
+///   asks the kernel which route it would take and refuses both. A full-tunnel VPN, whose
+///   tunnel is the default route, and the router's own public IPv4 address stay reachable.
 /// - Only ports 80 and 443 are allowed.
 final class EgressProxy: Sendable {
     static let guestSocketPath = "/run/pico-proxy.sock"
@@ -213,11 +217,17 @@ final class EgressProxy: Sendable {
             }
             let addresses = await Self.resolve(host: host, port: port)
             let localAddresses = Self.localAddresses()
-            guard let address = addresses.first(where: { Self.isAllowed($0, localAddresses: localAddresses) }) else {
+            let publicAddresses = addresses.filter { Self.isAllowed($0, localAddresses: localAddresses) }
+            guard !publicAddresses.isEmpty else {
                 let reason = addresses.isEmpty ? "doesn't resolve" : "only private or local addresses"
                 log("[\(account)] blocked \(host):\(port): \(reason)")
                 try await Self.reply(clientOut, addresses.isEmpty ? 502 : 403,
                                      addresses.isEmpty ? "Can't resolve \(host)." : "\(host) is a private or local address.")
+                return
+            }
+            guard let address = publicAddresses.first(where: Self.routesToInternet) else {
+                log("[\(account)] blocked \(host):\(port): routes to a local network or a VPN")
+                try await Self.reply(clientOut, 403, "\(host) is on a network this Mac is attached to, or behind its VPN.")
                 return
             }
 
@@ -327,14 +337,112 @@ final class EgressProxy: Sendable {
     }
 
     static func isAllowed(_ address: SocketAddress, localAddresses: Set<[UInt8]>) -> Bool {
-        let bytes: [UInt8]?
-        switch address {
-        case .v4(let v4): bytes = withUnsafeBytes(of: v4.address.sin_addr) { Array($0) }
-        case .v6(let v6): bytes = withUnsafeBytes(of: v6.address.sin6_addr) { Array($0) }
-        default: bytes = nil
-        }
-        guard let bytes else { return false }
+        guard let bytes = bytes(of: address) else { return false }
         return isAllowed(bytes, localAddresses: localAddresses)
+    }
+
+    /// The address's network-order bytes: 4 for IPv4, 16 for IPv6.
+    static func bytes(of address: SocketAddress) -> [UInt8]? {
+        switch address {
+        case .v4(let v4): withUnsafeBytes(of: v4.address.sin_addr) { Array($0) }
+        case .v6(let v6): withUnsafeBytes(of: v6.address.sin6_addr) { Array($0) }
+        default: nil
+        }
+    }
+
+    // MARK: Routes
+
+    /// The route the kernel picks for an address: its interface, and whether it goes through a
+    /// router. An address the Mac reaches without a router is on a network it's attached to.
+    struct Route: Equatable {
+        var interfaceIndex: UInt16
+        var viaGateway: Bool
+    }
+
+    /// Whether the Mac would reach `address` the way it reaches the internet. Asks the kernel
+    /// on every connection, so it follows the Mac between networks.
+    static func routesToInternet(_ address: SocketAddress) -> Bool {
+        guard var bytes = bytes(of: address) else { return false }
+        // An IPv4-mapped address (::ffff:a.b.c.d) is reached over IPv4.
+        if bytes.count == 16, Array(bytes[0..<12]) == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] {
+            bytes = Array(bytes[12..<16])
+        }
+        let any = [UInt8](repeating: 0, count: bytes.count)
+        return isInternetRoute(route(to: bytes), defaultRoute: route(to: any, isDefault: true))
+    }
+
+    /// Only routes on the default route's interface, and through a router when the default route
+    /// has one. A route without a router there is on-link: a device on the Mac's own network,
+    /// even with a public IPv6 address. A route on another interface goes into a VPN's tunnel,
+    /// or onto a second network. A full-tunnel VPN's default route is often the tunnel itself,
+    /// with no router, and then everything through the tunnel counts as the internet.
+    static func isInternetRoute(_ route: Route?, defaultRoute: Route?) -> Bool {
+        guard let route, let defaultRoute, route.interfaceIndex == defaultRoute.interfaceIndex else { return false }
+        return route.viaGateway || !defaultRoute.viaGateway
+    }
+
+    /// Asks the kernel's routing socket for the route to `bytes` (4 or 16 bytes), as
+    /// `route -n get` does; with `isDefault`, for the default route of that family.
+    static func route(to bytes: [UInt8], isDefault: Bool = false) -> Route? {
+        let fd = socket(PF_ROUTE, SOCK_RAW, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var timeout = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+
+        var addresses = socketAddressBytes(bytes)
+        var which = RTA_DST
+        if isDefault {
+            // The default route is the one whose netmask is all zeros.
+            addresses += socketAddressBytes([UInt8](repeating: 0, count: bytes.count))
+            which |= RTA_NETMASK
+        } else {
+            // Asks the kernel to name the route's interface.
+            var link = sockaddr_dl()
+            link.sdl_len = UInt8(MemoryLayout<sockaddr_dl>.size)
+            link.sdl_family = sa_family_t(AF_LINK)
+            addresses += withUnsafeBytes(of: link) { Array($0) }
+            which |= RTA_IFP
+        }
+        var header = rt_msghdr()
+        header.rtm_msglen = UInt16(MemoryLayout<rt_msghdr>.size + addresses.count)
+        header.rtm_version = UInt8(RTM_VERSION)
+        header.rtm_type = UInt8(RTM_GET)
+        header.rtm_addrs = which
+        header.rtm_pid = getpid()
+        let sequence = Int32.random(in: 1...Int32.max)
+        header.rtm_seq = sequence
+        let message = withUnsafeBytes(of: header) { Array($0) } + addresses
+        // Fails with ESRCH when there's no route at all.
+        guard message.withUnsafeBytes({ write(fd, $0.baseAddress, $0.count) }) == message.count else { return nil }
+
+        // The socket also carries the system's other routing messages; skip to the answer.
+        var reply = [UInt8](repeating: 0, count: 2048)
+        while true {
+            let count = reply.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+            guard count >= MemoryLayout<rt_msghdr>.size else { return nil }
+            let answer = reply.withUnsafeBytes { $0.loadUnaligned(as: rt_msghdr.self) }
+            guard answer.rtm_pid == header.rtm_pid, answer.rtm_seq == sequence else { continue }
+            guard answer.rtm_errno == 0 else { return nil }
+            return Route(interfaceIndex: answer.rtm_index, viaGateway: answer.rtm_flags & RTF_GATEWAY != 0)
+        }
+    }
+
+    /// A `sockaddr_in` or `sockaddr_in6` holding `bytes`. Both sizes are multiples of 4, the
+    /// alignment the routing socket expects between addresses.
+    private static func socketAddressBytes(_ bytes: [UInt8]) -> [UInt8] {
+        if bytes.count == 4 {
+            var address = sockaddr_in()
+            address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            address.sin_family = sa_family_t(AF_INET)
+            withUnsafeMutableBytes(of: &address.sin_addr) { $0.copyBytes(from: bytes) }
+            return withUnsafeBytes(of: address) { Array($0) }
+        }
+        var address = sockaddr_in6()
+        address.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        address.sin6_family = sa_family_t(AF_INET6)
+        withUnsafeMutableBytes(of: &address.sin6_addr) { $0.copyBytes(from: bytes) }
+        return withUnsafeBytes(of: address) { Array($0) }
     }
 
     /// The policy, on the address's network-order bytes (4 for IPv4, 16 for IPv6).

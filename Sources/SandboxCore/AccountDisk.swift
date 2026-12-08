@@ -11,8 +11,15 @@ import Foundation
 ///
 /// Every operation runs with the account's lock held and the VM stopped, so a
 /// checkpoint is always taken from a cleanly unmounted disk.
+///
+/// A checkpoint keeps every block the disk has changed since it was taken, so an
+/// account keeps at most `maxCheckpoints`; saving one more removes the oldest.
 struct AccountDisk {
     let directory: URL
+
+    static let maxCheckpoints = 10
+    /// The labels restores and resets give the checkpoint that undoes them.
+    static let automaticLabels = ["before-restore", "before-reset"]
 
     var disk: URL { directory.appending(path: "disk.ext4") }
     var checkpointsDirectory: URL { directory.appending(path: "checkpoints") }
@@ -100,7 +107,29 @@ struct AccountDisk {
         }
         let id = Self.checkpointID(label: label)
         try cloneAtomically(disk, to: checkpointsDirectory.appending(path: "\(id).ext4"))
+        try pruneCheckpoints(keeping: id)
         return try checkpoint(id: id)
+    }
+
+    /// Removes a checkpoint, and with it the blocks only it kept.
+    func deleteCheckpoint(id: String) throws {
+        try FileManager.default.removeItem(at: checkpoint(id: id).url)
+        try syncDirectory(checkpointsDirectory)
+    }
+
+    /// Removes the oldest checkpoints past `maxCheckpoints`, the automatic ones restores and
+    /// resets made before any named one, and never `kept`, the one just saved.
+    private func pruneCheckpoints(keeping kept: String) throws {
+        let all = try list().filter { $0.id != kept }  // oldest first
+        let excess = all.count + 1 - Self.maxCheckpoints
+        guard excess > 0 else { return }
+        let isAutomatic = { (id: String) in Self.automaticLabels.contains { id.hasSuffix("-\($0)") } }
+        let removed = (all.filter { isAutomatic($0.id) } + all.filter { !isAutomatic($0.id) }).prefix(excess)
+        for checkpoint in removed {
+            try FileManager.default.removeItem(at: checkpoint.url)
+        }
+        try syncDirectory(checkpointsDirectory)
+        log("[\(directory.lastPathComponent)] removed old checkpoints: \(removed.map(\.id).joined(separator: ", "))")
     }
 
     // MARK: Restore
@@ -124,6 +153,7 @@ struct AccountDisk {
         crash(if: .undo, crashAfter)
 
         try finishRestore(from: source, crashAfter: crashAfter)
+        try pruneCheckpoints(keeping: undo)
         return try checkpoint(id: undo)
     }
 
