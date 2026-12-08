@@ -96,6 +96,39 @@ actor SandboxPool {
         }
     }
 
+    /// Reads a UTF-8 text file of at most `maxBytes` from the sandbox, changes it with `change`,
+    /// and writes it back, all in one turn on the account. copyIn truncates the file in place
+    /// rather than replacing it, so the file keeps its permissions.
+    func editFile<T: Sendable>(
+        _ account: Account, path: String, maxBytes: Int, _ change: (String) throws -> (String, T)
+    ) async throws -> T {
+        try await withAccount(account) {
+            let container = try await self.sandbox(for: account).container
+            let info = try await SandboxHost.exec(["/bin/sh", "-c", """
+                [ -e "$1" ] || { echo "No such file: $1" >&2; exit 1; }
+                [ -f "$1" ] || { echo "Not a file: $1" >&2; exit 1; }
+                stat -L -c %s "$1"
+                """, "pico-size", path], in: container, timeoutSeconds: 30)
+            guard info.exitCode == 0, let size = Int(info.stdout.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                throw SpikeError(info.stderr.isEmpty ? "Can't read \(path)." : info.stderr)
+            }
+            guard size <= maxBytes else { throw SpikeError("\(path) is over \(maxBytes >> 20) MB; edit it with run instead.") }
+
+            let staging = self.host.root.appending(path: "staging")
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+            let copy = staging.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: copy) }
+            try await container.copyOut(from: URL(filePath: path), to: copy)
+            guard let text = String(data: try Data(contentsOf: copy), encoding: .utf8) else {
+                throw SpikeError("\(path) isn't UTF-8 text, so edit_file can't change it.")
+            }
+            let (changed, result) = try change(text)
+            try Data(changed.utf8).write(to: copy)
+            try await container.copyIn(from: copy, to: URL(filePath: path))
+            return result
+        }
+    }
+
     func checkpoints(_ account: Account) async throws -> [AccountDisk.Checkpoint] {
         try await withAccount(account) { try self.host.accountDisk(account).list() }
     }
