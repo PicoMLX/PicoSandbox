@@ -46,7 +46,7 @@ public enum SandboxService {
         }
         let token = newToken()
         let pool = try await SandboxPool(host: host, idleTimeout: .seconds(idleSeconds), maxRunning: maxRunning)
-        let server = SandboxServer(port: port, token: token, pool: pool)
+        let server = SandboxServer(port: port, token: token) { await SandboxTools.makeServer(pool: pool) }
         let served: Result<Void, Error>
         do {
             try await server.run { port in
@@ -82,11 +82,16 @@ final class SandboxServer: Sendable {
     let token: String
     let sessions: SessionStore
 
-    init(port: Int, token: String, pool: SandboxPool) {
+    /// `makeServer` makes the MCP server for each new session.
+    init(port: Int, token: String, makeServer: @escaping @Sendable () async -> Server) {
         self.port = port
         self.token = token
-        self.sessions = SessionStore { await SandboxTools.makeServer(pool: pool) }
+        self.sessions = SessionStore(makeServer: makeServer)
     }
+
+    /// How long a graceful shutdown may wait for responses still being written before the
+    /// server cancels them. The sandboxes stop only after the server does.
+    static let gracefulShutdownLimit = Duration.seconds(5)
 
     /// Listens until the task is cancelled, then shuts down gracefully, as PicoXcodeBridge does.
     func run(onListening: @escaping @Sendable (Int) async -> Void) async throws {
@@ -101,12 +106,19 @@ final class SandboxServer: Sendable {
         )
         // The group runs in its own task so that cancelling `run` shuts the server down
         // gracefully instead of cancelling its connections mid-write.
-        let group = ServiceGroup(services: [app], logger: app.logger)
+        var configuration = ServiceGroupConfiguration(services: [app], logger: app.logger)
+        configuration.maximumGracefulShutdownDuration = Self.gracefulShutdownLimit
+        let group = ServiceGroup(configuration: configuration)
         let running = Task { try await group.run() }
         try await withTaskCancellationHandler {
             try await running.value
-        } onCancel: {
-            Task { await group.triggerGracefulShutdown() }
+        } onCancel: { [sessions] in
+            // Pico keeps each session's event stream open, and a graceful shutdown waits for
+            // every response to end, so the sessions close first. That ends their streams.
+            Task {
+                await sessions.closeAll()
+                await group.triggerGracefulShutdown()
+            }
         }
     }
 
@@ -196,12 +208,26 @@ actor SessionStore {
 
     private let makeServer: @Sendable () async -> Server
     private var sessions: [String: Session] = [:]
+    /// Set at shutdown. Pico renews a forgotten session, which would open a new event stream.
+    private var closed = false
 
     init(makeServer: @escaping @Sendable () async -> Server) {
         self.makeServer = makeServer
     }
 
+    /// Ends every session and its event streams, and refuses new ones.
+    func closeAll() async {
+        closed = true
+        let open = sessions.values
+        sessions.removeAll()
+        for session in open { await session.transport.disconnect() }
+        if !open.isEmpty { log("closed \(open.count) MCP sessions for shutdown") }
+    }
+
     func handle(_ request: MCP.HTTPRequest) async -> MCP.HTTPResponse {
+        if closed {
+            return .error(statusCode: 503, .internalError("Pico Sandbox is shutting down."))
+        }
         if let id = request.header(HTTPHeaderName.sessionID), let session = sessions[id] {
             let response = await session.transport.handleRequest(request)
             if request.method.uppercased() == "DELETE", response.statusCode == 200 {

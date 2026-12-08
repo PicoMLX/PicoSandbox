@@ -70,8 +70,9 @@ post({"jsonrpc": "2.0", "method": "notifications/initialized"}, session)
 
 _, _, body = post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, session)
 names = [tool["name"] for tool in body["result"]["tools"]]
-check("tools/list has the seven tools", names == ["run", "write_file", "read_file", "list_checkpoints",
-                                                   "create_checkpoint", "restore_checkpoint", "reset_sandbox"], names)
+check("tools/list has the eight tools", names == ["run", "write_file", "read_file", "list_checkpoints",
+                                                   "create_checkpoint", "delete_checkpoint", "restore_checkpoint",
+                                                   "reset_sandbox"], names)
 
 next_id = 10
 

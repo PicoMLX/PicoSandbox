@@ -90,11 +90,22 @@ struct Serve: AsyncParsableCommand {
     var idleSeconds = 60
     @Option(help: "Most sandboxes running at once.")
     var maxRunning = 2
+    @Flag(help: .hidden)
+    var simulateStopFailure = false
+    /// For `scripts/pool-test.py`: sets the free-space floor this many bytes below the free space
+    /// now, as the server measures it. A negative value puts it above.
+    @Option(help: .hidden)
+    var freeSpaceHeadroomBytes: Int64?
 
     func run() async throws {
         let root = options.host.root
+        var host = options.host
+        host.simulateStopFailure = simulateStopFailure
+        if let freeSpaceHeadroomBytes, let available = host.availableSpace() {
+            host.freeSpaceFloor = available - freeSpaceHeadroomBytes
+        }
         try await SandboxService.serve(
-            host: options.host, port: port, idleSeconds: idleSeconds, maxRunning: maxRunning
+            host: host, port: port, idleSeconds: idleSeconds, maxRunning: maxRunning
         ) { port, token in
             // The app publishes to the shared app group. A command-line tool can't
             // reach the app group's defaults, so it writes a file instead.

@@ -1,4 +1,5 @@
 import Darwin
+import NIOCore
 import Testing
 @testable import SandboxCore
 
@@ -65,6 +66,43 @@ import Testing
         let (parsedHost, parsedPort) = try #require(EgressProxy.splitHostPort(target))
         #expect(parsedHost == host)
         #expect(parsedPort == port)
+    }
+
+    // MARK: Routes
+
+    /// A public address can belong to a device on the Mac's own network (home routers hand
+    /// out public IPv6 addresses) or to a range a split-tunnel VPN routes into its tunnel.
+    /// The address checks passed both; the route check refuses them.
+    @Test func onlyRoutesTheWayTheInternetGoesAreAllowed() {
+        let en0 = UInt16(4), utun3 = UInt16(20)
+        let viaRouter = EgressProxy.Route(interfaceIndex: en0, viaGateway: true)
+        #expect(EgressProxy.isInternetRoute(viaRouter, defaultRoute: viaRouter))
+        // A device on the LAN, reached directly.
+        #expect(!EgressProxy.isInternetRoute(.init(interfaceIndex: en0, viaGateway: false), defaultRoute: viaRouter))
+        // A public range a VPN routes into its tunnel, or a second network's router.
+        #expect(!EgressProxy.isInternetRoute(.init(interfaceIndex: utun3, viaGateway: true), defaultRoute: viaRouter))
+        #expect(!EgressProxy.isInternetRoute(.init(interfaceIndex: utun3, viaGateway: false), defaultRoute: viaRouter))
+        // No route, or no default route: offline.
+        #expect(!EgressProxy.isInternetRoute(nil, defaultRoute: viaRouter))
+        #expect(!EgressProxy.isInternetRoute(viaRouter, defaultRoute: nil))
+    }
+
+    @Test func aFullTunnelVPNWithoutARouterStillReachesTheInternet() {
+        let en0 = UInt16(4), utun3 = UInt16(20)
+        let tunnel = EgressProxy.Route(interfaceIndex: utun3, viaGateway: false)
+        #expect(EgressProxy.isInternetRoute(tunnel, defaultRoute: tunnel))
+        #expect(!EgressProxy.isInternetRoute(.init(interfaceIndex: en0, viaGateway: false), defaultRoute: tunnel))
+    }
+
+    @Test(arguments: ["127.0.0.1", "::1"])
+    func loopbackIsNotTheInternet(_ address: String) throws {
+        #expect(!EgressProxy.routesToInternet(try SocketAddress(ipAddress: address, port: 80)))
+    }
+
+    @Test(.enabled(if: EgressProxy.route(to: [0, 0, 0, 0], isDefault: true) != nil, "needs an IPv4 default route"))
+    func aPublicAddressIsTheInternetWhenTheMacIsOnline() throws {
+        #expect(EgressProxy.routesToInternet(try SocketAddress(ipAddress: "1.1.1.1", port: 443)))
+        #expect(EgressProxy.routesToInternet(try SocketAddress(ipAddress: "::ffff:1.1.1.1", port: 443)))
     }
 
     private func bytes(_ text: String) -> [UInt8] {

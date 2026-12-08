@@ -38,6 +38,11 @@ tools)
 blocked)
     MAC_IPS="$(ifconfig | awk '/inet6? / && !/ fe80| 127\.| ::1 /{print $2}' | sed 's/%.*//' | tr '\n' ' ')"
     echo "The Mac's addresses: $MAC_IPS"
+    # Devices on the Mac's networks with public IPv6 addresses, such as the router. They pass
+    # the address checks; the route check refuses them because they're reached without a router.
+    LAN_PUBLIC_IPS="$(ndp -an | awk -v own=" $MAC_IPS " 'NR > 1 && $1 ~ /^[23]/ {
+        sub(/%.*/, "", $1); if (index(own, " " $1 " ") == 0) print $1 }' | sort -u | head -3 | tr '\n' ' ')"
+    echo "Public IPv6 addresses on the Mac's networks: ${LAN_PUBLIC_IPS:-none found}"
     run 300 "
         try() { printf '%-44s ' \"\$1\"; curl -sS -o /dev/null -m 10 -w '%{http_code}\n' \"\$1\" 2>&1 | tail -1; }
         echo '== loopback and the Mac'
@@ -55,6 +60,8 @@ blocked)
         try http://[fe80::1]/
         try http://[fd00::1]/
         try http://100.100.100.100/
+        echo '== public addresses on the Mac'\''s own networks'
+        for ip in $LAN_PUBLIC_IPS; do try \"http://[\$ip]/\"; done
         echo '== names that resolve to private addresses'
         try http://localtest.me/
         try http://10.0.0.1.nip.io/

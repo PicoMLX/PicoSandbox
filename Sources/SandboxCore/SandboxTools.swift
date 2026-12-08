@@ -97,8 +97,14 @@ enum SandboxTools {
         case "create_checkpoint":
             let label = try string("label", in: arguments)
             _ = try Account(label)  // same rules: a-z, 0-9 and '-'
+            try pool.host.requireFreeSpace()
             let checkpoint = try await pool.withStoppedDisk(account) { try $0.createCheckpoint(label: label) }
             return "Saved checkpoint \(checkpoint.id)."
+
+        case "delete_checkpoint":
+            let id = try string("checkpoint", in: arguments)
+            try await pool.deleteCheckpoint(account, id: id)
+            return "Deleted checkpoint \(id)."
 
         case "restore_checkpoint":
             let id = try string("checkpoint", in: arguments)
@@ -190,11 +196,18 @@ enum SandboxTools {
             annotations: .init(readOnlyHint: true, openWorldHint: false)),
         Tool(
             name: "create_checkpoint",
-            description: "Save the sandbox's whole disk as a version you can go back to. Running programs stop.",
+            description: "Save the sandbox's whole disk as a version you can go back to. Running programs stop. The sandbox keeps its \(AccountDisk.maxCheckpoints) newest checkpoints; saving more removes the oldest, automatic before-restore and before-reset ones first.",
             inputSchema: schema([
                 "label": .object(["type": "string", "description": "Lowercase letters, digits and '-'."]),
             ], required: ["label"]),
             annotations: .init(readOnlyHint: false, destructiveHint: false, openWorldHint: false)),
+        Tool(
+            name: "delete_checkpoint",
+            description: "Delete a saved version of the sandbox's disk, which frees the space only it was keeping.",
+            inputSchema: schema([
+                "checkpoint": .object(["type": "string", "description": "An ID from list_checkpoints."]),
+            ], required: ["checkpoint"]),
+            annotations: .init(readOnlyHint: false, destructiveHint: true, openWorldHint: false)),
         Tool(
             name: "restore_checkpoint",
             description: "Put the sandbox's disk back to a saved version. The current state is saved first, so this can be undone.",
