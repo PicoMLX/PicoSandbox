@@ -12,6 +12,10 @@ Download the app ZIP attached to the latest stable release when available. Quit 
 
 If your current version has no **Check for Updates…** command, install the first updater-enabled version this way once. With automatic updates enabled, the app downloads new versions in the background and installs a prepared update when you next quit. Choose **Check for Updates…** in its menu-bar menu to check immediately.
 
+## Connect to Pico
+
+Open Pico Sandbox on the same Mac as Pico. Its menu-bar status shows **Serving Pico** when it is ready. In Pico, choose **Add Connector**, select **Pico Sandbox**, and save the connection. Pico reads the address and access token from the shared app group. If the service is unavailable, check Pico Sandbox’s menu-bar status.
+
 ## Publish a stable update
 
 1. Set a numeric marketing version and increment the integer build number, including when rebuilding a release. Archive the Release configuration in Xcode, distribute through **Direct Distribution**, and export the notarized app. Use the original bundle identifier and team TPKP4XK352.
