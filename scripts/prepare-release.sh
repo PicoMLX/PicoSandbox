@@ -25,7 +25,8 @@ existing=$(/usr/bin/xmllint --xpath "count(/rss/channel/item/*[local-name()='ver
 [[ $existing == 0 ]] || fail "Build $build must be higher than every published build."
 
 /usr/bin/codesign --verify --deep --strict "$app"
-/usr/bin/codesign --verify -R 'anchor apple generic and certificate leaf[subject.OU] = "TPKP4XK352" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$app"
+# A leading "=" tells codesign to parse the requirement as text instead of a file path.
+/usr/bin/codesign --verify -R '=anchor apple generic and certificate leaf[subject.OU] = "TPKP4XK352" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$app"
 /usr/bin/xcrun stapler validate "$app"
 public_key=$("$tools/generate_keys" --account "$bundle_id" -p)
 [[ -n $public_key && $(plist SUPublicEDKey) == "$public_key" ]] || fail "The embedded public key differs from the $bundle_id Keychain account."
