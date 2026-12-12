@@ -19,7 +19,7 @@ enum SandboxTools {
         HTTPS; a refused host answers 403 and names the setting to change.
         """
 
-    static func makeServer(pool: SandboxPool) async -> Server {
+    static func makeServer(pool: SandboxPool, activity: SandboxToolActivity) async -> Server {
         let server = Server(
             name: "pico-sandbox",
             version: "0.1.0-spike",
@@ -35,6 +35,10 @@ enum SandboxTools {
                 throw MCPError.invalidParams("This sandbox needs the Pico account in _meta[\"\(accountKey)\"].")
             }
             let account = Account.forPicoUser(userID)
+            guard activity.beginCall() else {
+                return CallTool.Result(content: [.text(text: "Pico Sandbox is restarting for an update. Retry when it reconnects.")], isError: true)
+            }
+            defer { activity.endCall() }
             let start = ContinuousClock.now
             do {
                 let arguments = params.arguments ?? [:]

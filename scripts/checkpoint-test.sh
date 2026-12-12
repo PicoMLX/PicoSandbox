@@ -34,7 +34,7 @@ expect "restore" "$(state)" v1
 "$BIN" restore --account "$ACCOUNT" --checkpoint "$(latest before-restore)" > /dev/null
 expect "undo the restore" "$(state)" v2
 
-for step in journal undo clone swap; do
+for step in journal undo clone swap prune; do
     write v3
     "$BIN" restore --account "$ACCOUNT" --checkpoint "$V1" --crash-after "$step"
     case $step in

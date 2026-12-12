@@ -214,7 +214,7 @@ The spike includes a benchmark that runs the whole lifecycle from one command an
 
 ## Decisions for you
 
-1. ~~Companion or separate app~~ **Decided: a separate app.** Still open: its name, and how it updates.
+1. **Decided.** Pico Sandbox ships as a separate app and uses Sparkle for updates. Its final name remains open. [Installation and releases](../README.md#install)
 2. Base distribution and tool list.
 3. Starting limits: memory, vCPUs, disk budget, idle timeout. Concurrency comes from the spike.
 4. Network default once the proxy exists: internet on or off, and whether to use an allow list.

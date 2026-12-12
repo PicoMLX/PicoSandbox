@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+    <channel>
+        <title>Pico Sandbox Updates</title>
+        <link>https://github.com/PicoMLX/PicoSandbox/releases</link>
+        <description>Stable releases of Pico Sandbox.</description>
+    </channel>
+</rss>
