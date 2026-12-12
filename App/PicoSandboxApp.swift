@@ -1,5 +1,7 @@
 import AppKit
+import Combine
 import SandboxCore
+import Sparkle
 import SwiftUI
 
 @main
@@ -8,15 +10,18 @@ struct PicoSandboxApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            SandboxMenu(controller: delegate.controller)
+            SandboxMenu(controller: delegate.controller, updates: delegate.updates)
         } label: {
             Image(nsImage: delegate.controller.menuBarImage)
                 .accessibilityLabel("Pico Sandbox")
+            if delegate.updates?.availableVersion != nil {
+                Text("↑").accessibilityLabel("Update available")
+            }
         }
         .menuBarExtraStyle(.menu)
 
         Settings {
-            NetworkSettingsView()
+            NetworkSettingsView(updates: delegate.updates)
         }
     }
 }
@@ -24,6 +29,11 @@ struct PicoSandboxApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let controller = SandboxController()
+    #if DEBUG
+    let updates: SandboxUpdates? = nil
+    #else
+    private(set) lazy var updates: SandboxUpdates? = SandboxUpdates(activity: controller.activity)
+    #endif
     private var terminationSignal: (any DispatchSourceSignal)?
     private var isTerminating = false
 
@@ -38,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         source.resume()
         terminationSignal = source
         controller.start()
+        updates?.start()
     }
 
     /// Waits for every sandbox to shut down cleanly, so no disk is left mid-write.
@@ -60,6 +71,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 struct SandboxMenu: View {
     let controller: SandboxController
+    let updates: SandboxUpdates?
     @Environment(\.openSettings) private var openSettings
 
     var body: some View {
@@ -77,6 +89,13 @@ struct SandboxMenu: View {
         .keyboardShortcut(",")
         Button("Open Data Folder") { NSWorkspace.shared.open(SandboxService.defaultRoot) }
         Divider()
+        if let updates {
+            if let version = updates.availableVersion {
+                Text("Version \(version) is available")
+            }
+            Button("Check for Updates…") { updates.checkForUpdates() }
+                .disabled(!updates.canCheckForUpdates)
+        }
         Button("Quit Pico Sandbox") { NSApp.terminate(nil) }
             .keyboardShortcut("q")
     }
@@ -88,6 +107,7 @@ struct SandboxMenu: View {
 @MainActor
 @Observable
 final class SandboxController {
+    let activity = SandboxToolActivity()
     /// The app group Pico Server, Pico Studio and PicoXcodeBridge share.
     static let appGroups = ["group.com.starlingprotocol.pico"]
     static let port = 7438
@@ -129,7 +149,8 @@ final class SandboxController {
         serverTask = Task {
             do {
                 try await SandboxService.serve(
-                    port: Self.port, idleSeconds: 60, maxRunning: 2, networkPolicy: { NetworkSettings.load() }
+                    port: Self.port, idleSeconds: 60, maxRunning: 2, networkPolicy: { NetworkSettings.load() },
+                    activity: activity
                 ) { port, token in
                     await MainActor.run { self.didStart(port: port, token: token) }
                 }
@@ -201,6 +222,7 @@ enum NetworkSettings {
 }
 
 struct NetworkSettingsView: View {
+    let updates: SandboxUpdates?
     @State private var mode = NetworkSettings.load().mode
     @State private var hosts = NetworkSettings.load().allowedHosts.joined(separator: "\n")
 
@@ -227,6 +249,14 @@ struct NetworkSettingsView: View {
             Text("Whatever this says, sandboxes never reach this Mac, your local network or link-local addresses, and use only ports 80 and 443. Changes apply to the next connection.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if let updates {
+                Section("Updates") {
+                    Toggle("Check for Updates Automatically", isOn: Binding(
+                        get: { updates.automaticallyChecksForUpdates },
+                        set: { updates.setAutomaticChecks($0) }
+                    ))
+                }
+            }
         }
         .formStyle(.grouped)
         .frame(width: 480)
@@ -239,5 +269,83 @@ struct NetworkSettingsView: View {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
         NetworkSettings.save(NetworkPolicy(mode: mode, allowedHosts: list))
+    }
+}
+
+// MARK: - Updates
+
+@MainActor
+@Observable
+final class SandboxUpdates: NSObject, SPUUpdaterDelegate, @MainActor SPUStandardUserDriverDelegate {
+    private let activity: SandboxToolActivity
+    @ObservationIgnored private lazy var controller = SPUStandardUpdaterController(
+        startingUpdater: false, updaterDelegate: self, userDriverDelegate: self
+    )
+    @ObservationIgnored private var observations: Set<AnyCancellable> = []
+    private(set) var canCheckForUpdates = false
+    private(set) var automaticallyChecksForUpdates = false
+    private(set) var availableVersion: String?
+
+    init(activity: SandboxToolActivity) {
+        self.activity = activity
+    }
+
+    func start() {
+        let updater = controller.updater
+        updater.publisher(for: \.canCheckForUpdates)
+            .sink { [weak self] in self?.canCheckForUpdates = $0 }
+            .store(in: &observations)
+        updater.publisher(for: \.automaticallyChecksForUpdates)
+            .sink { [weak self] in self?.automaticallyChecksForUpdates = $0 }
+            .store(in: &observations)
+        controller.startUpdater()
+    }
+
+    func setAutomaticChecks(_ enabled: Bool) {
+        controller.updater.automaticallyChecksForUpdates = enabled
+    }
+
+    func checkForUpdates() {
+        NSApp.activate()
+        controller.checkForUpdates(nil)
+    }
+
+    var supportsGentleScheduledUpdateReminders: Bool { true }
+
+    func standardUserDriverShouldHandleShowingScheduledUpdate(_ update: SUAppcastItem, andInImmediateFocus immediateFocus: Bool) -> Bool {
+        false
+    }
+
+    func standardUserDriverWillHandleShowingUpdate(_ handleShowingUpdate: Bool, forUpdate update: SUAppcastItem, state: SPUUserUpdateState) {
+        if !handleShowingUpdate { availableVersion = update.displayVersionString }
+    }
+
+    func standardUserDriverDidReceiveUserAttention(forUpdate update: SUAppcastItem) {
+        availableVersion = nil
+    }
+
+    func standardUserDriverWillFinishUpdateSession() {
+        availableVersion = nil
+    }
+
+    func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem, immediateInstallationBlock: @escaping () -> Void) -> Bool {
+        availableVersion = item.displayVersionString
+        return false // Leave Sparkle in charge of installation on quit or at the user's request.
+    }
+
+    func updaterShouldRelaunchApplication(_ updater: SPUUpdater) -> Bool {
+        if activity.prepareForUpdate() { return true }
+        let alert = NSAlert()
+        alert.messageText = String(localized: "Restart Pico Sandbox while work is running?")
+        alert.informativeText = String(localized: "Restarting now can interrupt a command or checkpoint. Choose Install Later to let the work finish.")
+        alert.addButton(withTitle: String(localized: "Install Later"))
+        alert.addButton(withTitle: String(localized: "Restart Now"))
+        NSApp.activate()
+        guard alert.runModal() == .alertSecondButtonReturn else { return false }
+        return activity.prepareForUpdate(interruptActiveCalls: true)
+    }
+
+    func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: (any Error)?) {
+        activity.resumeAfterUpdateAttempt()
     }
 }

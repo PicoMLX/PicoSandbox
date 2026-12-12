@@ -4,6 +4,45 @@ import Hummingbird
 import MCP
 import NIOCore
 import ServiceLifecycle
+import Synchronization
+
+/// Coordinates an updater restart with tool calls across all MCP sessions.
+public final class SandboxToolActivity: Sendable {
+    private struct State {
+        var activeCalls = 0
+        var restarting = false
+    }
+
+    private let state = Mutex(State())
+
+    public init() {}
+
+    func beginCall() -> Bool {
+        state.withLock { state in
+            guard !state.restarting else { return false }
+            state.activeCalls += 1
+            return true
+        }
+    }
+
+    func endCall() {
+        state.withLock { $0.activeCalls -= 1 }
+    }
+
+    /// Closes admission atomically with checking for active work, so a new command
+    /// cannot slip in between the update confirmation and the application's shutdown.
+    public func prepareForUpdate(interruptActiveCalls: Bool = false) -> Bool {
+        state.withLock { state in
+            guard state.activeCalls == 0 || interruptActiveCalls else { return false }
+            state.restarting = true
+            return true
+        }
+    }
+
+    public func resumeAfterUpdateAttempt() {
+        state.withLock { $0.restarting = false }
+    }
+}
 
 /// What the app and the command-line tool run: the sandbox pool behind the MCP
 /// server, until the calling task is cancelled.
@@ -28,16 +67,18 @@ public enum SandboxService {
     public static func serve(
         root: URL = defaultRoot, port: Int, idleSeconds: Int, maxRunning: Int,
         networkPolicy: @escaping @Sendable () -> NetworkPolicy = { .default },
+        activity: SandboxToolActivity = SandboxToolActivity(),
         onListening: @escaping @Sendable (_ port: Int, _ token: String) async -> Void
     ) async throws {
         let host = SandboxHost(
             root: root, baseImage: SandboxHost.defaultBaseImage, debugKernel: false, cpus: 2, memoryMiB: 1024,
             network: true, networkPolicy: networkPolicy)
-        try await serve(host: host, port: port, idleSeconds: idleSeconds, maxRunning: maxRunning, onListening: onListening)
+        try await serve(host: host, port: port, idleSeconds: idleSeconds, maxRunning: maxRunning, activity: activity, onListening: onListening)
     }
 
     static func serve(
         host: SandboxHost, port: Int, idleSeconds: Int, maxRunning: Int,
+        activity: SandboxToolActivity = SandboxToolActivity(),
         onListening: @escaping @Sendable (_ port: Int, _ token: String) async -> Void
     ) async throws {
         // The Host check compares against this port, so it has to be the one the server gets.
@@ -46,7 +87,7 @@ public enum SandboxService {
         }
         let token = newToken()
         let pool = try await SandboxPool(host: host, idleTimeout: .seconds(idleSeconds), maxRunning: maxRunning)
-        let server = SandboxServer(port: port, token: token) { await SandboxTools.makeServer(pool: pool) }
+        let server = SandboxServer(port: port, token: token) { await SandboxTools.makeServer(pool: pool, activity: activity) }
         let served: Result<Void, Error>
         do {
             try await server.run { port in
