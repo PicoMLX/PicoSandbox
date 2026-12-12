@@ -28,7 +28,7 @@ struct AccountDisk {
 
     /// Steps after which `--crash-after` kills the process, to test recovery.
     enum Step: String, CaseIterable {
-        case journal, undo, clone, swap
+        case journal, undo, clone, swap, prune
     }
 
     struct Checkpoint {
@@ -43,6 +43,8 @@ struct AccountDisk {
         var source: String
         /// The checkpoint that keeps the state from before the restore.
         var undo: String
+        /// Absent in older journals and until the disk swap is durable.
+        var diskReplaced: Bool?
     }
 
     // MARK: Lock
@@ -146,14 +148,14 @@ struct AccountDisk {
             throw SpikeError("this account has no disk yet")
         }
         let undo = Self.checkpointID(label: undoLabel)
-        try writeJournal(Journal(source: source.path, undo: undo))
+        let journal = Journal(source: source.path, undo: undo)
+        try writeJournal(journal)
         crash(if: .journal, crashAfter)
 
         try cloneAtomically(disk, to: checkpointsDirectory.appending(path: "\(undo).ext4"))
         crash(if: .undo, crashAfter)
 
-        try finishRestore(from: source, crashAfter: crashAfter)
-        try pruneCheckpoints(keeping: undo)
+        try finishRestore(journal, crashAfter: crashAfter)
         return try checkpoint(id: undo)
     }
 
@@ -165,7 +167,7 @@ struct AccountDisk {
         let undoURL = checkpointsDirectory.appending(path: "\(journal.undo).ext4")
         if FileManager.default.fileExists(atPath: undoURL.path) {
             // The old disk is safe in the undo checkpoint: finish the restore.
-            try finishRestore(from: URL(filePath: journal.source), crashAfter: nil)
+            try finishRestore(journal)
             return "finished an interrupted restore (undo checkpoint \(journal.undo))"
         } else {
             // The swap never started, so the disk is unchanged: roll back.
@@ -176,18 +178,25 @@ struct AccountDisk {
         }
     }
 
-    private func finishRestore(from source: URL, crashAfter: Step?) throws {
-        try? FileManager.default.removeItem(at: restoringURL)
-        try clone(source, to: restoringURL)
-        crash(if: .clone, crashAfter)
+    private func finishRestore(_ journal: Journal, crashAfter: Step? = nil) throws {
+        if journal.diskReplaced != true {
+            try? FileManager.default.removeItem(at: restoringURL)
+            try clone(URL(filePath: journal.source), to: restoringURL)
+            crash(if: .clone, crashAfter)
 
-        // rename(2) replaces disk.ext4 in one step.
-        guard rename(restoringURL.path, disk.path) == 0 else {
-            throw SpikeError("can't replace the disk: \(errno)")
+            // rename(2) replaces disk.ext4 in one step.
+            guard rename(restoringURL.path, disk.path) == 0 else {
+                throw SpikeError("can't replace the disk: \(errno)")
+            }
+            try syncDirectory(directory)
+            crash(if: .swap, crashAfter)
+
+            // Pruning may delete the source. Record that recovery can now skip the swap.
+            try writeJournal(Journal(source: journal.source, undo: journal.undo, diskReplaced: true))
         }
-        try syncDirectory(directory)
-        crash(if: .swap, crashAfter)
 
+        try pruneCheckpoints(keeping: journal.undo)
+        crash(if: .prune, crashAfter)
         try FileManager.default.removeItem(at: journalURL)
         try syncDirectory(directory)
     }

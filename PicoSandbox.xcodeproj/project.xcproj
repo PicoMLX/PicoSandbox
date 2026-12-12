@@ -33,11 +33,14 @@
         { "path": "AppIcon.icon", "target-membership": [ "Pico Sandbox/resources" ] },
         { "path": "Assets.xcassets", "target-membership": [ "Pico Sandbox/resources" ] },
       ],
-    }, {
+    },
+    { "kind": "folder", "path": "Tests/SandboxCoreTests", "target-membership": [ "SandboxCoreTests" ] },
+    {
       "kind": "group",
       "name": "Products",
       "children": [
         { "path": "<PRODUCTS>/Pico Sandbox.app", "id": "7A0C1D2E0000000000000023", "type": "wrapper.application", "index": false },
+        { "path": "<PRODUCTS>/SandboxCoreTests.xctest", "id": "7A0C1D2E0000000000000024", "type": "wrapper.cfbundle", "index": false },
       ],
     },
   ],
@@ -82,6 +85,30 @@
         "PRODUCT_NAME": "Pico Sandbox",
         "REGISTER_APP_GROUPS": "YES",
         "SWIFT_EMIT_LOC_STRINGS": "YES",
+        "SWIFT_VERSION": "6.0",
+      },
+    }, {
+      "name": "SandboxCoreTests",
+      "id": "7A0C1D2E0000000000000051",
+      "product": "Products/SandboxCoreTests.xctest",
+      "product-type": "bundle.unit-test",
+      "build-phases": [
+        "compile-sources",
+        "frameworks",
+        "resources",
+      ],
+      "package-product-members": [
+        {
+          "package": ".",
+          "product-name": "SandboxCore",
+          "build-phase": { "build-phase": "frameworks" },
+        },
+      ],
+      "build-settings": {
+        "CODE_SIGN_STYLE": "Automatic",
+        "GENERATE_INFOPLIST_FILE": "YES",
+        "PRODUCT_BUNDLE_IDENTIFIER": "com.starlingprotocol.pico-sandbox.tests",
+        "PRODUCT_NAME": "$(TARGET_NAME)",
         "SWIFT_VERSION": "6.0",
       },
     },
