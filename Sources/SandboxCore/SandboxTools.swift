@@ -130,7 +130,8 @@ enum SandboxTools {
                 arguments: ["/bin/sh", "-c", FileTools.grepScript, "pico-grep", path] + options + ["--", pattern],
                 workingDirectory: "/root",
                 timeoutSeconds: 60)
-            if let reply = FileTools.grepReply(result.stdout, folder: path, limit: limit, context: context) { return reply }
+            if let reply = FileTools.grepReply(
+                result.stdout, folder: path, limit: limit, context: context, timedOut: result.timedOut) { return reply }
             let errors = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             guard errors.isEmpty else { throw SpikeError(errors) }
             return "No matches found."
@@ -144,7 +145,7 @@ enum SandboxTools {
                 workingDirectory: "/root", timeoutSeconds: 60)
             let errors = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             guard result.exitCode == 0 || errors.isEmpty else { throw SpikeError(errors) }
-            return FileTools.findReply(result.stdout, limit: limit)
+            return FileTools.findReply(result.stdout, limit: limit, timedOut: result.timedOut)
 
         case "list_files":
             let path = try absolutePath(arguments, default: "/root")
@@ -216,7 +217,10 @@ enum SandboxTools {
         out=$dir/$id.stdout err=$dir/$id.stderr
         if [ "$(df -Pk /tmp 2>/dev/null | awk 'NR == 2 { print $4 }')" -gt 102400 ] 2>/dev/null \\
             && mkdir -p "$dir" 2>/dev/null && : >"$out" 2>/dev/null && : >"$err" 2>/dev/null; then
-            timeout -k 5 "$1" /bin/sh -c "$2" >"$out" 2>"$err" & group=$!
+            # Readers opened first keep the output if the command deletes these files, as
+            # rm -rf /tmp/* does. The command doesn't get them.
+            exec 3<"$out" 4<"$err"
+            timeout -k 5 "$1" /bin/sh -c "$2" >"$out" 2>"$err" 3<&- 4<&- & group=$!
         else
             out= err=
             timeout -k 5 "$1" /bin/sh -c "$2" & group=$!
@@ -234,6 +238,9 @@ enum SandboxTools {
             rm -f "$1.end"
         }
         if [ -n "$out" ]; then
+            [ -e "$out" ] || { mkdir -p "$dir" && cat <&3 >"$out"; } 2>/dev/null
+            [ -e "$err" ] || { mkdir -p "$dir" && cat <&4 >"$err"; } 2>/dev/null
+            exec 3<&- 4<&-
             show "$out"; show "$err" >&2
             ls -1t "$dir" | tail -n +21 | while read -r name; do rm -f "$dir/$name"; done
         fi

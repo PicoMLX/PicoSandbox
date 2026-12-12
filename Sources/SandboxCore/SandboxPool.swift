@@ -119,7 +119,7 @@ actor SandboxPool {
             let copy = staging.appending(path: UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: copy) }
             try await container.copyOut(from: URL(filePath: path), to: copy)
-            guard let text = String(data: try Data(contentsOf: copy), encoding: .utf8) else {
+            guard let text = FileTools.text(try Data(contentsOf: copy)) else {
                 throw SpikeError("\(path) isn't UTF-8 text, so edit_file can't change it.")
             }
             let (changed, result) = try change(text)

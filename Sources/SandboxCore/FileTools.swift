@@ -48,6 +48,12 @@ enum FileTools {
         return edits
     }
 
+    /// A file's bytes as text for `edit_file`, or nil when they aren't UTF-8. Unlike
+    /// `String(data:encoding:)`, it keeps a leading byte-order mark, so an edit writes it back.
+    static func text(_ data: Data) -> String? {
+        String(validating: data, as: UTF8.self)
+    }
+
     /// Applies `edits` to a file's text. Each old text must match exactly one place in the
     /// original, counting matches that overlap, and no two edits may overlap: all are matched
     /// against the original, not one after another. In a file with CRLF line endings, an old text
@@ -253,7 +259,8 @@ enum FileTools {
     /// `grep`'s reply from `grepScript`'s output: `path:line: text` for a match and
     /// `path-line- text` for context, up to `limit` matches with the context after the last one.
     /// Paths that start with `./` are in `folder`. Nil when nothing matched and ripgrep finished.
-    static func grepReply(_ json: String, folder: String, limit: Int, context: Int) -> String? {
+    /// `timedOut` says the time limit stopped the search, perhaps before ripgrep printed anything.
+    static func grepReply(_ json: String, folder: String, limit: Int, context: Int, timedOut: Bool = false) -> String? {
         var lines: [String] = []
         var matches = 0
         var moreMatches = false
@@ -302,10 +309,11 @@ enum FileTools {
         // ripgrep ends with a summary, unless the 1 MB cut or the time limit stopped it.
         let finished = events.last.flatMap { try? decoder.decode(RipgrepEvent.self, from: Data($0.utf8)) }?.type == "summary"
         let stopped = "The search stopped before the end, so more matches may be missing. Use a narrower path, glob or pattern"
-        guard matches > 0 else { return finished || events.isEmpty ? nil : "No matches before the search stopped.\n\n[\(stopped)]" }
+        let complete = !timedOut && (finished || events.isEmpty)
+        guard matches > 0 else { return complete ? nil : "No matches before the search stopped.\n\n[\(stopped)]" }
         var notes: [String] = []
         if moreMatches { notes.append("\(limit) matches limit reached. Use limit=\(limit * 2) for more, or a narrower pattern") }
-        if !moreMatches, !finished { notes.append(stopped) }
+        if !moreMatches, !complete { notes.append(stopped) }
         if cutLines { notes.append("Some lines were cut to \(maxGrepLineLength) characters. Use read_file to see whole lines") }
         return withinLimits(lines, notes: notes)
     }
@@ -332,14 +340,20 @@ enum FileTools {
         return arguments + ["--", pattern, path]
     }
 
-    /// `find`'s reply from fd's output, which lists at most `limit + 1` paths.
-    static func findReply(_ output: String, limit: Int) -> String {
+    /// `find`'s reply from fd's output, which lists at most `limit + 1` paths. `timedOut` says the
+    /// time limit stopped fd, so the list may be incomplete.
+    static func findReply(_ output: String, limit: Int, timedOut: Bool = false) -> String {
         var paths = output.split(separator: "\n").map(String.init)
-        guard !paths.isEmpty else { return "No files found matching the pattern." }
+        let stopped = "The search stopped before the end, so more files may be missing. Use a narrower path or pattern"
+        guard !paths.isEmpty else {
+            return timedOut ? "No files found before the search stopped.\n\n[\(stopped)]" : "No files found matching the pattern."
+        }
         var notes: [String] = []
         if paths.count > limit {
             paths = Array(paths.prefix(limit))
             notes.append("\(limit) results limit reached. Use limit=\(limit * 2) for more, or a narrower pattern")
+        } else if timedOut {
+            notes.append(stopped)
         }
         return withinLimits(paths, notes: notes)
     }
