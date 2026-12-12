@@ -129,6 +129,42 @@ actor SandboxPool {
         }
     }
 
+    /// A file from the account's VM, at most `maxBytes`. The VM first copies at most
+    /// `maxBytes + 1` bytes of it to a temporary file, and that copy comes to the Mac, so a file
+    /// that grows after the size check, or a huge sparse one, can't send more. Links resolve in
+    /// the VM.
+    func copyOutFile(_ account: Account, path: String, maxBytes: Int) async throws -> Data {
+        try await withAccount(account) {
+            let container = try await self.sandbox(for: account).container
+            let copy = try await SandboxHost.exec(["/bin/sh", "-c", """
+                [ -e "$1" ] || { echo "No such file: $1" >&2; exit 1; }
+                [ -f "$1" ] || { echo "Not a file: $1" >&2; exit 1; }
+                size=$(stat -L -c %s "$1") || exit 1
+                [ "$size" -le "$2" ] || { echo "$size"; exit 3; }
+                mkdir -p /tmp/pico-share && t=$(mktemp /tmp/pico-share/XXXXXXXX) || exit 1
+                head -c "$(($2 + 1))" "$1" > "$t" || { rm -f "$t"; exit 1; }
+                echo "$t"
+                """, "pico-share", path, String(maxBytes)], in: container, timeoutSeconds: 60)
+            let output = copy.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if copy.exitCode == 3, let size = Int(output) { throw SpikeError(FileTools.tooBigToShare(path, size: size)) }
+            guard copy.exitCode == 0, output.hasPrefix("/tmp/pico-share/") else {
+                throw SpikeError(copy.stderr.isEmpty ? "Can't read \(path)." : copy.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+
+            let staging = self.host.root.appending(path: "staging")
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+            let local = staging.appending(path: UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: local) }
+            var failure: (any Error)?
+            do { try await container.copyOut(from: URL(filePath: output), to: local) } catch { failure = error }
+            _ = try? await SandboxHost.exec(["rm", "-f", output], in: container, timeoutSeconds: 30)
+            if let failure { throw failure }
+            let data = try Data(contentsOf: local)
+            guard data.count <= maxBytes else { throw SpikeError(FileTools.tooBigToShare(path, size: data.count)) }
+            return data
+        }
+    }
+
     func checkpoints(_ account: Account) async throws -> [AccountDisk.Checkpoint] {
         try await withAccount(account) { try self.host.accountDisk(account).list() }
     }

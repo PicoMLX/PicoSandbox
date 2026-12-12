@@ -41,9 +41,12 @@ enum SandboxTools {
             defer { activity.endCall() }
             let start = ContinuousClock.now
             do {
-                let text = try await call(params.name, arguments: params.arguments ?? [:], account: account, pool: pool)
+                let arguments = params.arguments ?? [:]
+                let content: [Tool.Content] = params.name == "share_file"
+                    ? try await shareFile(arguments, account: account, pool: pool)
+                    : [.text(text: try await call(params.name, arguments: arguments, account: account, pool: pool))]
                 log("[\(account.name)] \(params.name) in \(ContinuousClock.now - start)")
-                return CallTool.Result(content: [.text(text: text)], isError: false)
+                return CallTool.Result(content: content, isError: false)
             } catch let error as MCPError {
                 throw error
             } catch {
@@ -188,6 +191,14 @@ enum SandboxTools {
         default:
             throw MCPError.invalidParams("Unknown tool: \(name)")
         }
+    }
+
+    /// The one tool whose result holds more than text. The caption is for the chat, which reads
+    /// it from the call's arguments.
+    private static func shareFile(_ arguments: [String: Value], account: Account, pool: SandboxPool) async throws -> [Tool.Content] {
+        let path = try absolutePath(arguments)
+        let data = try await pool.copyOutFile(account, path: path, maxBytes: FileTools.maxShareBytes)
+        return FileTools.sharedContent(path: path, data: data)
     }
 
     private static func string(_ key: String, in arguments: [String: Value]) throws -> String {
@@ -343,6 +354,14 @@ enum SandboxTools {
                 "path": .object(["type": "string", "description": "Absolute path of the folder. Default /root."]),
                 "limit": .object(["type": "integer", "minimum": 1, "maximum": 5000, "description": "Most entries to show. Default 500."]),
             ], required: []),
+            annotations: .init(readOnlyHint: true, openWorldHint: false)),
+        Tool(
+            name: "share_file",
+            description: "Show the user a file you made in your sandbox, such as a chart, image, video, audio clip, PDF or CSV: it appears in the chat. Use it instead of describing the file. One file per call, up to 25 MB.",
+            inputSchema: schema([
+                "path": .object(["type": "string", "description": "Absolute path of the file, such as /root/chart.png."]),
+                "caption": .object(["type": "string", "description": "Optional line to show with the file."]),
+            ], required: ["path"]),
             annotations: .init(readOnlyHint: true, openWorldHint: false)),
         Tool(
             name: "list_checkpoints",

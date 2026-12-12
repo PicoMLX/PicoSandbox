@@ -3,8 +3,8 @@ import MCP
 import Testing
 @testable import SandboxCore
 
-/// edit_file's matching, the replies of read_file, grep, find and list_files, which follow
-/// Pi's coding agent, and how run keeps a command's output.
+/// Covers edit_file matching, the Pi-style replies from read_file, grep, find and list_files,
+/// how run captures command output, and what share_file sends.
 @Suite struct FileToolsTests {
 
     // MARK: edit_file
@@ -262,5 +262,70 @@ import Testing
         #expect(result.stdout == "before\ndone\n")
         #expect(result.stderr == "warning\n")
         #expect(result.status == 0)
+    }
+
+    // MARK: share_file
+
+    private let png = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+    @Test func shareFileSendsAnImageAsImageContentNamingItsPath() throws {
+        let content = FileTools.sharedContent(path: "/root/chart.png", data: png)
+        #expect(content.count == 2)
+        #expect(content.first == .text(text: "Sent chart.png (8 bytes, image/png)."))
+        guard case let .image(data, mimeType, _, meta) = content.last else {
+            Issue.record("not image content: \(content)")
+            return
+        }
+        #expect(Data(base64Encoded: data) == png)
+        #expect(mimeType == "image/png")
+        #expect(meta?["pico.ai/uri"] == .string("sandbox:///root/chart.png"))
+    }
+
+    @Test func shareFileSendsAudioAsAudioAndEverythingElseAsAResource() throws {
+        let mp3 = FileTools.sharedContent(path: "/root/a.mp3", data: Data("ID3".utf8))
+        guard case let .audio(_, mimeType, _, meta) = mp3.last else {
+            Issue.record("not audio content: \(mp3)")
+            return
+        }
+        #expect(mimeType == "audio/mpeg")
+        #expect(meta?["pico.ai/uri"] == .string("sandbox:///root/a.mp3"))
+
+        let pdf = Data("%PDF-1.7\n".utf8)
+        for (path, type, uri) in [
+            ("/root/out/my report.pdf", "application/pdf", "sandbox:///root/out/my%20report.pdf"),
+            // SVG can carry scripts, so it's never image content.
+            ("/root/logo.svg", "image/svg+xml", "sandbox:///root/logo.svg"),
+        ] {
+            let content = FileTools.sharedContent(path: path, data: pdf)
+            guard case let .resource(resource, _, _) = content.last else {
+                Issue.record("not a resource: \(content)")
+                continue
+            }
+            #expect(resource.uri == uri)
+            #expect(resource.mimeType == type)
+            #expect(resource.blob.flatMap { Data(base64Encoded: $0) } == pdf)
+        }
+    }
+
+    @Test func aFileWithoutAKnownExtensionGetsItsTypeFromItsFirstBytes() {
+        #expect(FileTools.mimeType(path: "/root/plot", data: png) == "image/png")
+        #expect(FileTools.mimeType(path: "/root/report", data: Data("%PDF-1.7".utf8)) == "application/pdf")
+        #expect(FileTools.mimeType(path: "/root/clip", data: Data([0, 0, 0, 0x20]) + Data("ftypisom".utf8)) == "video/mp4")
+        #expect(FileTools.mimeType(path: "/root/build.log", data: Data("ok\n".utf8)) == "text/plain")
+        #expect(FileTools.mimeType(path: "/root/blob", data: Data([0x01, 0x00, 0xFE])) == "application/octet-stream")
+        #expect(FileTools.mimeType(path: "/root/data.csv", data: Data()) == "text/csv")
+        // Linux names that macOS reads as Mac formats.
+        #expect(FileTools.mimeType(path: "/root/weights.bin", data: Data([0x01])) == "application/octet-stream")
+        #expect(FileTools.mimeType(path: "/root/tone.WAV", data: Data()) == "audio/wav")
+    }
+
+    @Test func sizesReadTheWayTheChatShowsThem() {
+        #expect(FileTools.sizeText(1) == "1 byte")
+        #expect(FileTools.sizeText(1000) == "1000 bytes")
+        #expect(FileTools.sizeText(48 * 1024) == "48 KB")
+        #expect(FileTools.sizeText(25 << 20) == "25 MB")
+        #expect(FileTools.sizeText(30 << 20 | 200 << 10) == "30.2 MB")
+        #expect(FileTools.sizeText(25 << 20 + 1) == "25.1 MB")
+        #expect(FileTools.tooBigToShare("/root/a.mp4", size: 30 << 20).hasPrefix("/root/a.mp4 is 30 MB, over the 25 MB a shared file can be."))
     }
 }
