@@ -3,8 +3,8 @@ import MCP
 import Testing
 @testable import SandboxCore
 
-/// edit_file's matching, the replies of read_file, grep, find and list_files, which follow Pi's
-/// coding agent, and what share_file sends.
+/// Covers edit_file matching, the Pi-style replies from read_file, grep, find and list_files,
+/// how run captures command output, and what share_file sends.
 @Suite struct FileToolsTests {
 
     // MARK: edit_file
@@ -70,6 +70,13 @@ import Testing
     @Test func aByteOrderMarkStays() throws {
         let (content, _) = try edit("\u{FEFF}import os\n", [("import os", "import sys")])
         #expect(Array(content.utf8) == [0xEF, 0xBB, 0xBF] + Array("import sys\n".utf8))
+    }
+
+    @Test func aByteOrderMarkStaysFromTheFilesBytesToTheEdit() throws {
+        let text = try #require(FileTools.text(Data([0xEF, 0xBB, 0xBF] + Array("import os\n".utf8))))
+        let (content, _) = try edit(text, [("import os", "import sys")])
+        #expect(Array(content.utf8) == [0xEF, 0xBB, 0xBF] + Array("import sys\n".utf8))
+        #expect(FileTools.text(Data([0xFF, 0x41])) == nil)
     }
 
     @Test func takesTheFormsModelsSendEditsIn() throws {
@@ -189,6 +196,12 @@ import Testing
         #expect(FileTools.grepReply(nothing, folder: "/", limit: 100, context: 0) == "No matches before the search stopped.\n\n" + stopped)
     }
 
+    @Test func grepSaysWhenTheTimeLimitStoppedItBeforeItPrintedAnything() {
+        let stopped = "[The search stopped before the end, so more matches may be missing. Use a narrower path, glob or pattern]"
+        #expect(FileTools.grepReply("", folder: "/", limit: 100, context: 0, timedOut: true)
+            == "No matches before the search stopped.\n\n" + stopped)
+    }
+
     // MARK: find
 
     @Test func aNamePatternMatchesAtAnyDepth() {
@@ -212,9 +225,43 @@ import Testing
         #expect(FileTools.listReply("app.py\tf\nsrc\td\n.git\td\n", limit: 2) == "app.py\nsrc/\n\n[2 entries limit reached. Use limit=4 for more]")
     }
 
+    @Test func findSaysWhenTheTimeLimitStoppedIt() {
+        let stopped = "[The search stopped before the end, so more files may be missing. Use a narrower path or pattern]"
+        #expect(FileTools.findReply("", limit: 10, timedOut: true) == "No files found before the search stopped.\n\n" + stopped)
+        #expect(FileTools.findReply("/a\n", limit: 10, timedOut: true) == "/a\n\n" + stopped)
+    }
+
     @Test func repliesStopAt50KB() {
         let paths = (1...2000).map { "/root/" + String(repeating: "p", count: 40) + "\($0)" }.joined(separator: "\n")
         #expect(FileTools.findReply(paths, limit: 5000).hasSuffix("[50 KB limit reached]"))
+    }
+
+    // MARK: run
+
+    /// Runs `SandboxTools.runSupervisor` here on the Mac, with its captures in `captures`.
+    private func supervise(_ command: String, captures: URL) throws -> (stdout: String, stderr: String, status: Int32) {
+        let script = SandboxTools.runSupervisor.replacingOccurrences(of: "dir=/tmp/pico-run", with: "dir='\(captures.path)'")
+        #expect(script != SandboxTools.runSupervisor)
+        let process = Process()
+        process.executableURL = URL(filePath: "/bin/sh")
+        process.arguments = ["-c", script, "pico-run", "10", command]
+        let stdout = Pipe(), stderr = Pipe()
+        process.standardOutput = stdout
+        process.standardError = stderr
+        try process.run()
+        let out = stdout.fileHandleForReading.readDataToEndOfFile()
+        let err = stderr.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        return (String(decoding: out, as: UTF8.self), String(decoding: err, as: UTF8.self), process.terminationStatus)
+    }
+
+    @Test func runKeepsTheOutputOfACommandThatDeletesItsCaptures() throws {
+        let captures = FileManager.default.temporaryDirectory.appending(path: "pico-run-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: captures) }
+        let result = try supervise("echo before; rm -rf '\(captures.path)'; echo done; echo warning >&2", captures: captures)
+        #expect(result.stdout == "before\ndone\n")
+        #expect(result.stderr == "warning\n")
+        #expect(result.status == 0)
     }
 
     // MARK: share_file
