@@ -6,6 +6,9 @@ discovery.json that `sandbox-spike serve` writes, then checks:
 - a tool call without an account in _meta is rejected;
 - two accounts each get their own sandbox: alice's file isn't visible to bob;
 - the run tool reports exit codes and time limits, and leaves nothing running past them;
+- the file tools: write_file makes folders, edit_file replaces exact text and keeps a script
+  executable, grep, find and list_files look around (from the search folder, past a 1 MB line,
+  through a link), read_file and run cut long output and say how to see the rest;
 - commands see the tools disk, when one is built;
 - first commands from three new accounts at once never run more than the app's two VMs.
 
@@ -70,9 +73,9 @@ post({"jsonrpc": "2.0", "method": "notifications/initialized"}, session)
 
 _, _, body = post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, session)
 names = [tool["name"] for tool in body["result"]["tools"]]
-check("tools/list has the eight tools", names == ["run", "write_file", "read_file", "list_checkpoints",
-                                                   "create_checkpoint", "delete_checkpoint", "restore_checkpoint",
-                                                   "reset_sandbox"], names)
+check("tools/list has the twelve tools", names == ["run", "write_file", "read_file", "edit_file", "grep", "find",
+                                                    "list_files", "list_checkpoints", "create_checkpoint",
+                                                    "delete_checkpoint", "restore_checkpoint", "reset_sandbox"], names)
 
 next_id = 10
 
@@ -107,6 +110,74 @@ check("the time limit also killed the background child", text.startswith("0"), r
 text = call("run", {"command": "sh -c 'trap \"\" TERM; sleep 61' & wait", "timeout_seconds": 2}, "smoke-bob")["result"]["content"][0]["text"]
 text = call("run", {"command": "ps -eo args | grep -c '^sleep 61' || true"}, "smoke-bob")["result"]["content"][0]["text"]
 check("the time limit killed a worker that ignores TERM", text.startswith("0"), repr(text))
+
+
+
+def reply(tool, arguments, user="smoke-alice"):
+    """The tool's text and whether it's an error."""
+    result = call(tool, arguments, user)["result"]
+    return result["content"][0]["text"], result["isError"]
+
+
+call("run", {"command": "rm -rf /root/proj /root/long /root/src-link /tmp/pico-run"}, "smoke-alice")
+_, error = reply("write_file", {"path": "/root/proj/src/deep/a.py", "content": "print('a')\n"})
+text, _ = reply("read_file", {"path": "/root/proj/src/deep/a.py"})
+check("write_file makes the folders a path needs", not error and text == "print('a')\n", text)
+reply("write_file", {"path": "/root/proj/run.sh", "content": "#!/bin/sh\necho one\necho end\n"})
+reply("run", {"command": "chmod +x /root/proj/run.sh"})
+text, error = reply("edit_file", {"path": "/root/proj/run.sh", "edits": [{"old_text": "echo one", "new_text": "echo two"}]})
+check("edit_file replaces exact text", not error and text.startswith("Replaced 1 block in /root/proj/run.sh."), text)
+text, _ = reply("run", {"command": "/root/proj/run.sh"})
+check("an edited script stays executable", text == "two\nend\n[exit 0]", repr(text))
+text, error = reply("edit_file", {"path": "/root/proj/run.sh", "edits": [{"old_text": "echo", "new_text": "printf"}]})
+check("edit_file refuses text that matches twice", error and "matches 2 places" in text, text)
+text, error = reply("edit_file", {"path": "/root/proj/none.sh", "edits": [{"old_text": "a", "new_text": "b"}]})
+check("edit_file reports a missing file", error and text.startswith("No such file: /root/proj/none.sh"), text)
+
+text, error = reply("grep", {"pattern": "echo t", "path": "/root/proj"})
+check("grep finds a line", not error and text == "/root/proj/run.sh:2: echo two", text)
+reply("run", {"command": "git init -q /root/proj"})
+text, error = reply("grep", {"pattern": "repositoryformatversion", "path": "/root/proj"})
+check("grep skips .git", not error and text == "No matches found.", text)
+text, error = reply("grep", {"pattern": "nowhere-to-be-found", "path": "/root/proj"})
+check("grep says when nothing matched", not error and text == "No matches found.", text)
+text, error = reply("grep", {"pattern": "x", "path": "/root/missing"})
+check("grep reports a missing folder", error and "missing" in text, text)
+text, error = reply("find", {"pattern": "*.py", "path": "/root/proj"})
+check("find matches names at any depth", not error and text == "/root/proj/src/deep/a.py", text)
+text, error = reply("find", {"pattern": "src/**/*.py", "path": "/root/proj"})
+check("find matches a path from the search folder", not error and text == "/root/proj/src/deep/a.py", text)
+text, error = reply("list_files", {"path": "/root/proj"})
+check("list_files lists a folder, hidden entries too", not error and text == ".git/\nrun.sh\nsrc/", text)
+text, error = reply("grep", {"pattern": "print", "path": "/root/proj/src", "glob": "deep/*.py"})
+check("a grep glob with a slash starts at the search folder",
+      not error and text == "/root/proj/src/deep/a.py:1: print('a')", text)
+reply("run", {"command": "mkdir -p /root/long && ln -sfn /root/proj/src /root/src-link && "
+                         "{ head -c 1100000 /dev/zero | tr '\\0' x; echo ' needle'; echo 'needle again'; } > /root/long/a.txt"})
+text, error = reply("grep", {"pattern": "needle", "path": "/root/long"})
+check("grep cuts a 1 MB line in the sandbox and still shows the next match",
+      not error and text.startswith("/root/long/a.txt:1: " + "x" * 500 + "…\n/root/long/a.txt:2: needle again\n"), text[-200:])
+text, error = reply("list_files", {"path": "/root/src-link"})
+check("list_files follows a link to a folder", not error and text == "deep/", text)
+
+reply("run", {"command": "seq 1 3000 > /root/proj/n.txt"})
+text, _ = reply("read_file", {"path": "/root/proj/n.txt"})
+check("read_file stops at 2,000 lines and says where to go on",
+      text.endswith("2000\n\n[Showing lines 1-2000 of 3000. Use offset=2001 to continue.]"), text[-120:])
+text, _ = reply("read_file", {"path": "/root/proj/n.txt", "offset": 2001})
+check("read_file continues from offset", text.startswith("2001\n") and text.endswith("3000\n"), text[:20] + text[-20:])
+text, _ = reply("run", {"command": "seq 1 5000"})
+saved = text.split("Full output: ")[-1].split("]")[0]
+check("run keeps the end of long output and says where the rest is",
+      text.startswith("3001\n") and "5000\n\n[Showing the last 2000 of 5000 lines. Full output: /tmp/pico-run/" in text
+      and text.endswith("[exit 0]"), text[:20] + text[-160:])
+text, _ = reply("run", {"command": f"wc -l < {saved}"})
+check("the full output is in the sandbox", text == "5000\n[exit 0]", text)
+for _ in range(22):
+    reply("run", {"command": "seq 1 3000"})
+# Counted with list_files: a run call has its own output files in the folder while it runs.
+text, _ = reply("list_files", {"path": "/tmp/pico-run"})
+check("run keeps the newest 20 full outputs", len(text.splitlines()) == 20, text)
 
 tools = os.path.expanduser("~/Library/Application Support/PicoSandbox/store/tools/opt-tools.ext4")
 if os.path.exists(tools):

@@ -87,11 +87,74 @@ enum SandboxTools {
             let lines = lineRange(offset: arguments["offset"]?.intValue, limit: arguments["limit"]?.intValue)
             let result = try await pool.run(
                 account,
-                arguments: ["sed", "-n", "\(lines.lowerBound),\(lines.upperBound)p", "--", path],
+                arguments: ["/bin/sh", "-c", readScript, "pico-read", path, String(lines.lowerBound), String(lines.upperBound)],
                 workingDirectory: "/root",
                 timeoutSeconds: 30)
             guard result.exitCode == 0 else { throw SpikeError(result.stderr.isEmpty ? "Can't read \(path)." : result.stderr) }
-            return result.stdout.isEmpty ? "(no lines from \(lines.lowerBound))" : capped(result.stdout)
+            // The first line is the file's line count.
+            let output = result.stdout
+            let newline = output.firstIndex(of: "\n") ?? output.endIndex
+            guard let count = Int(output[..<newline]) else { throw SpikeError("Can't read \(path).") }
+            let text = newline == output.endIndex ? "" : String(output[output.index(after: newline)...])
+            return try FileTools.readReply(
+                text, first: lines.lowerBound,
+                requested: arguments["limit"] == nil ? nil : lines.upperBound - lines.lowerBound + 1,
+                totalLines: count, path: path)
+
+        case "edit_file":
+            let path = try absolutePath(arguments)
+            let edits = try FileTools.edits(from: arguments)
+            return try await pool.editFile(account, path: path, maxBytes: maxFileBytes) { text in
+                try FileTools.apply(edits, to: text, path: path)
+            }
+
+        case "grep":
+            let pattern = try string("pattern", in: arguments)
+            let path = try absolutePath(arguments, default: "/root")
+            let limit = min(max(arguments["limit"]?.intValue ?? 100, 1), 1000)
+            let context = min(max(arguments["context"]?.intValue ?? 0, 0), 20)
+            // Hidden files, but not .git's insides, which fd skips too.
+            var options = ["--no-config", "--json", "--line-number", "--color=never", "--hidden", "--glob=!.git"]
+            if arguments["ignore_case"]?.boolValue == true { options.append("--ignore-case") }
+            if arguments["literal"]?.boolValue == true { options.append("--fixed-strings") }
+            if var glob = arguments["glob"]?.stringValue {
+                let negated = glob.hasPrefix("!")
+                if negated { glob.removeFirst() }
+                while glob.hasPrefix("./") { glob.removeFirst(2) }
+                options += ["--glob", (negated ? "!" : "") + glob]
+            }
+            if context > 0 { options += ["--context", String(context)] }
+            // head stops ripgrep early on a large tree; the host keeps at most 1 MiB anyway.
+            let result = try await pool.run(
+                account,
+                arguments: ["/bin/sh", "-c", FileTools.grepScript, "pico-grep", path] + options + ["--", pattern],
+                workingDirectory: "/root",
+                timeoutSeconds: 60)
+            if let reply = FileTools.grepReply(
+                result.stdout, folder: path, limit: limit, context: context, timedOut: result.timedOut) { return reply }
+            let errors = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard errors.isEmpty else { throw SpikeError(errors) }
+            return "No matches found."
+
+        case "find":
+            let pattern = try string("pattern", in: arguments)
+            let path = try absolutePath(arguments, default: "/root")
+            let limit = min(max(arguments["limit"]?.intValue ?? 1000, 1), 5000)
+            let result = try await pool.run(
+                account, arguments: FileTools.findArguments(pattern: pattern, path: path, limit: limit),
+                workingDirectory: "/root", timeoutSeconds: 60)
+            let errors = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard result.exitCode == 0 || errors.isEmpty else { throw SpikeError(errors) }
+            return FileTools.findReply(result.stdout, limit: limit, timedOut: result.timedOut)
+
+        case "list_files":
+            let path = try absolutePath(arguments, default: "/root")
+            let limit = min(max(arguments["limit"]?.intValue ?? 500, 1), 5000)
+            let result = try await pool.run(
+                account, arguments: ["/bin/sh", "-c", FileTools.listScript, "pico-list", path, String(limit + 1)],
+                workingDirectory: "/root", timeoutSeconds: 60)
+            guard result.exitCode == 0 else { throw SpikeError(result.stderr.isEmpty ? "Can't list \(path)." : result.stderr) }
+            return FileTools.listReply(result.stdout, limit: limit)
 
         case "list_checkpoints":
             let checkpoints = try await pool.checkpoints(account)
@@ -132,21 +195,64 @@ enum SandboxTools {
         return value
     }
 
-    private static func absolutePath(_ arguments: [String: Value]) throws -> String {
-        let path = try string("path", in: arguments)
+    private static func absolutePath(_ arguments: [String: Value], default fallback: String? = nil) throws -> String {
+        let path = try fallback.map { arguments["path"]?.stringValue ?? $0 } ?? string("path", in: arguments)
         guard path.hasPrefix("/") else { throw MCPError.invalidParams("path must be absolute, such as /root/notes.txt.") }
         return path
     }
 
-    /// Runs command `$2` with /bin/sh, limited to `$1` seconds. timeout(1) puts the command in
-    /// its own process group and sends the group TERM at the limit, but it sends KILL only while
-    /// the command's shell is still running: a worker that ignores TERM outlives a shell that
-    /// died. So once the limit is hit, whatever is left of the group is killed here.
+    /// Runs command `$2` with /bin/sh, limited to `$1` seconds, and prints the end of its output.
+    ///
+    /// timeout(1) puts the command in its own process group and sends the group TERM at the
+    /// limit, but it sends KILL only while the command's shell is still running: a worker that
+    /// ignores TERM outlives a shell that died. So once the limit is hit, whatever is left of the
+    /// group is killed here.
+    ///
+    /// The command's stdout and stderr go to files in /tmp/pico-run. Each is printed whole when it
+    /// fits `FileTools.maxLines` and `maxBytes`. Otherwise its end is printed, where errors are,
+    /// with a line naming the file that keeps all of it; the newest 20 such files stay. With
+    /// under 100 MB free the output isn't kept, so a command can still free space on a full disk.
     static let runSupervisor = """
-        timeout -k 5 "$1" /bin/sh -c "$2" & group=$!
+        dir=/tmp/pico-run id=$(date +%Y%m%d-%H%M%S)-$$
+        out=$dir/$id.stdout err=$dir/$id.stderr
+        if [ "$(df -Pk /tmp 2>/dev/null | awk 'NR == 2 { print $4 }')" -gt 102400 ] 2>/dev/null \\
+            && mkdir -p "$dir" 2>/dev/null && : >"$out" 2>/dev/null && : >"$err" 2>/dev/null; then
+            # Readers opened first keep the output if the command deletes these files, as
+            # rm -rf /tmp/* does. The command doesn't get them.
+            exec 3<"$out" 4<"$err"
+            timeout -k 5 "$1" /bin/sh -c "$2" >"$out" 2>"$err" 3<&- 4<&- & group=$!
+        else
+            out= err=
+            timeout -k 5 "$1" /bin/sh -c "$2" & group=$!
+        fi
         wait "$group"; status=$?
         if [ "$status" -eq 124 ] || [ "$status" -eq 137 ]; then kill -9 -"$group" 2>/dev/null; fi
+        lines() { n=$(wc -l <"$1"); [ -s "$1" ] && [ "$(tail -c 1 "$1" | wc -l)" -eq 0 ] && n=$((n + 1)); echo "$n"; }
+        show() {
+            if [ "$(wc -c <"$1")" -le \(FileTools.maxBytes) ] && [ "$(lines "$1")" -le \(FileTools.maxLines) ]; then
+                cat "$1"; rm -f "$1"; return
+            fi
+            tail -n \(FileTools.maxLines) "$1" | tail -c \(FileTools.maxBytes) >"$1.end"
+            cat "$1.end"
+            printf '\\n[Showing the last %s of %s lines. Full output: %s]\\n' "$(lines "$1.end")" "$(lines "$1")" "$1"
+            rm -f "$1.end"
+        }
+        if [ -n "$out" ]; then
+            [ -e "$out" ] || { mkdir -p "$dir" && cat <&3 >"$out"; } 2>/dev/null
+            [ -e "$err" ] || { mkdir -p "$dir" && cat <&4 >"$err"; } 2>/dev/null
+            exec 3<&- 4<&-
+            show "$out"; show "$err" >&2
+            ls -1t "$dir" | tail -n +21 | while read -r name; do rm -f "$dir/$name"; done
+        fi
         exit "$status"
+        """
+
+    /// Prints the line count of file `$1`, then lines `$2` through `$3`, at most
+    /// `FileTools.readBytes` of them.
+    static let readScript = """
+        [ -e "$1" ] || { echo "No such file: $1" >&2; exit 1; }
+        [ -f "$1" ] || { echo "Not a file: $1" >&2; exit 1; }
+        awk 'END { print NR }' <"$1" && sed -n "$2,$3p" <"$1" | head -c \(FileTools.readBytes)
         """
 
     /// The lines `read_file` returns: from `offset` (1-based), at most `limit` of them (2,000 by
@@ -169,7 +275,7 @@ enum SandboxTools {
     static let tools: [Tool] = [
         Tool(
             name: "run",
-            description: "Run a shell command (/bin/sh -c) in your Linux sandbox and return stdout, stderr and the exit code. The command is killed after timeout_seconds.",
+            description: "Run a shell command (/bin/sh -c) in your Linux sandbox and return stdout, stderr and the exit code. The command is killed after timeout_seconds. Long output shows its last 2,000 lines or 50 KB, and the whole output is saved to a file in the sandbox.",
             inputSchema: schema([
                 "command": .object(["type": "string", "description": "The shell command."]),
                 "timeout_seconds": .object(["type": "integer", "minimum": 1, "maximum": 600, "description": "Default 60."]),
@@ -186,12 +292,57 @@ enum SandboxTools {
             annotations: .init(readOnlyHint: false, destructiveHint: true, openWorldHint: false)),
         Tool(
             name: "read_file",
-            description: "Read lines from a text file in your sandbox.",
+            description: "Read a text file in your sandbox. Shows up to 2,000 lines or 50 KB; for a longer file, continue with offset.",
             inputSchema: schema([
                 "path": .object(["type": "string", "description": "Absolute path."]),
                 "offset": .object(["type": "integer", "minimum": 1, "description": "First line, from 1. Default 1."]),
                 "limit": .object(["type": "integer", "minimum": 1, "maximum": 10000, "description": "Lines to read. Default 2000."]),
             ], required: ["path"]),
+            annotations: .init(readOnlyHint: true, openWorldHint: false)),
+        Tool(
+            name: "edit_file",
+            description: "Change a text file in your sandbox by replacing exact text. Each edit's old_text must match one place in the file exactly, including whitespace and line breaks, and edits must not overlap: all are matched against the file as it was. Put several changes to one file in one call.",
+            inputSchema: schema([
+                "path": .object(["type": "string", "description": "Absolute path."]),
+                "edits": .object([
+                    "type": "array",
+                    "minItems": 1,
+                    "items": schema([
+                        "old_text": .object(["type": "string", "description": "Text to replace. Must match one place in the file."]),
+                        "new_text": .object(["type": "string", "description": "Text to put in its place."]),
+                    ], required: ["old_text", "new_text"]),
+                ]),
+            ], required: ["path", "edits"]),
+            annotations: .init(readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false)),
+        Tool(
+            name: "grep",
+            description: "Search the contents of files in your sandbox with ripgrep. Returns path:line: text for each match. Skips files that .gitignore lists. Shows up to limit matches or 50 KB; long lines are cut to 500 characters.",
+            inputSchema: schema([
+                "pattern": .object(["type": "string", "description": "A regular expression, or plain text with literal."]),
+                "path": .object(["type": "string", "description": "Absolute path of a folder or file. Default /root."]),
+                "glob": .object(["type": "string", "description": "Only files matching this, such as '*.py' (any depth) or 'src/**/*.ts' (from path)."]),
+                "ignore_case": .object(["type": "boolean", "description": "Default false."]),
+                "literal": .object(["type": "boolean", "description": "Match pattern as plain text. Default false."]),
+                "context": .object(["type": "integer", "minimum": 0, "maximum": 20, "description": "Lines to show before and after each match. Default 0."]),
+                "limit": .object(["type": "integer", "minimum": 1, "maximum": 1000, "description": "Most matches to show. Default 100."]),
+            ], required: ["pattern"]),
+            annotations: .init(readOnlyHint: true, openWorldHint: false)),
+        Tool(
+            name: "find",
+            description: "Find files in your sandbox by name with fd. Returns absolute paths. Skips files that .gitignore lists. Shows up to limit results or 50 KB.",
+            inputSchema: schema([
+                "pattern": .object(["type": "string", "description": "A glob, such as '*.py' (names at any depth) or 'src/**/*.ts' (paths from path)."]),
+                "path": .object(["type": "string", "description": "Absolute path of the folder to search. Default /root."]),
+                "limit": .object(["type": "integer", "minimum": 1, "maximum": 5000, "description": "Most results to show. Default 1000."]),
+            ], required: ["pattern"]),
+            annotations: .init(readOnlyHint: true, openWorldHint: false)),
+        Tool(
+            name: "list_files",
+            description: "List a folder in your sandbox, sorted by name, with / after each folder. Includes hidden files. Shows up to limit entries or 50 KB.",
+            inputSchema: schema([
+                "path": .object(["type": "string", "description": "Absolute path of the folder. Default /root."]),
+                "limit": .object(["type": "integer", "minimum": 1, "maximum": 5000, "description": "Most entries to show. Default 500."]),
+            ], required: []),
             annotations: .init(readOnlyHint: true, openWorldHint: false)),
         Tool(
             name: "list_checkpoints",
