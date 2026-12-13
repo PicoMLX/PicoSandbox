@@ -92,9 +92,13 @@ One sandbox per account, created automatically, so there are no tools to create,
 
 | Tool | What it does | Pico preset |
 |---|---|---|
-| `run` | Runs a bounded shell command (`command`, `timeout_seconds`, `cwd`). Returns stdout, stderr and the exit code | Ask |
-| `write_file` | Writes text to a path in the sandbox | Ask |
-| `read_file` | Reads a file, with offset and limit | Allow |
+| `run` | Runs a bounded shell command (`command`, `timeout_seconds`, `cwd`). Returns stdout, stderr and the exit code. Long output shows its last 2,000 lines or 50 KB; the whole output is saved in `/tmp/pico-run`, which keeps the newest 20 | Ask |
+| `write_file` | Writes text to a path in the sandbox, making its folders | Ask |
+| `read_file` | Reads a file, with offset and limit: up to 2,000 lines or 50 KB, then a line saying which offset continues | Allow |
+| `edit_file` | Replaces exact text: a list of `old_text`/`new_text`, each matching one place in the original file | Ask |
+| `grep` | Searches file contents with ripgrep: pattern, path, glob, ignore case, literal, context; 100 matches by default | Allow |
+| `find` | Finds files by glob with fd; 1,000 results by default | Allow |
+| `list_files` | Lists a folder, `/` after folders, hidden entries included; 500 by default | Allow |
 | `list_checkpoints` | Lists saved versions | Allow |
 | `create_checkpoint` | Saves a version with a label. It stops the VM cleanly first. An account keeps its 10 newest; older ones go, automatic undo ones first | Ask |
 | `delete_checkpoint` | Deletes a version, freeing the space only it kept | Ask |
