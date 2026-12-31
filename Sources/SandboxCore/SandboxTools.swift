@@ -19,7 +19,7 @@ enum SandboxTools {
         HTTPS; a refused host answers 403 and names the setting to change.
         """
 
-    static func makeServer(pool: SandboxPool, activity: SandboxToolActivity) async -> Server {
+    static func makeServer(pool: SandboxPool, activity: SandboxToolActivity, filPairing: FilPairing? = nil) async -> Server {
         let server = Server(
             name: "pico-sandbox",
             version: "0.1.0-spike",
@@ -27,7 +27,7 @@ enum SandboxTools {
             capabilities: .init(tools: .init(listChanged: false))
         )
         await server.withMethodHandler(ListTools.self) { _ in
-            ListTools.Result(tools: tools)
+            ListTools.Result(tools: filPairing == nil ? tools : tools + [openFil])
         }
         await server.withMethodHandler(CallTool.self) { params in
             guard let userID = params._meta?[accountKey]?.stringValue, !userID.isEmpty else {
@@ -42,9 +42,24 @@ enum SandboxTools {
             let start = ContinuousClock.now
             do {
                 let arguments = params.arguments ?? [:]
-                let content: [Tool.Content] = params.name == "share_file"
-                    ? try await shareFile(arguments, account: account, pool: pool)
-                    : [.text(text: try await call(params.name, arguments: arguments, account: account, pool: pool))]
+                let content: [Tool.Content]
+                switch params.name {
+                case "share_file":
+                    content = try await shareFile(arguments, account: account, pool: pool)
+                case "fil":
+                    let result = try await FilTools.call(arguments) { body in
+                        try await pool.filRequest(account, body: body)
+                    }
+                    content = [.text(text: result)]
+                case "fil_open":
+                    guard let filPairing, arguments.count == 1, let code = arguments["code"]?.stringValue else {
+                        throw MCPError.invalidParams("Use a pairing code from Open Fil in the Pico Sandbox Mac app.")
+                    }
+                    try await pool.openFil(account, window: filPairing, code: code)
+                    content = [.text(text: "Fil is open on the server Mac. Close the window when you’re done.")]
+                default:
+                    content = [.text(text: try await call(params.name, arguments: arguments, account: account, pool: pool))]
+                }
                 log("[\(account.name)] \(params.name) in \(ContinuousClock.now - start)")
                 return CallTool.Result(content: content, isError: false)
             } catch let error as MCPError {
@@ -283,6 +298,17 @@ enum SandboxTools {
 
     // MARK: Definitions
 
+    static let openFil = Tool(
+        name: "fil_open",
+        description: """
+            Show this account’s entire Fil workspace on the server Mac. Only use a code the person \
+            just copied from Pico Sandbox → Open Fil on that Mac. Anyone there can see and edit all canvases. \
+            First use may download Fil and restart this account’s sandbox.
+            """,
+        inputSchema: schema(["code": .object(["type": "string", "description": "Single-use code from the Fil window."])],
+                            required: ["code"]),
+        annotations: .init(readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true))
+
     static let tools: [Tool] = [
         Tool(
             name: "run",
@@ -394,6 +420,7 @@ enum SandboxTools {
             description: "Start over from a fresh Ubuntu disk. The current disk is saved as a checkpoint first.",
             inputSchema: schema([:], required: []),
             annotations: .init(readOnlyHint: false, destructiveHint: true, openWorldHint: false)),
+        FilTools.tool,
     ]
 
     private static func schema(_ properties: [String: Value], required: [String]) -> Value {

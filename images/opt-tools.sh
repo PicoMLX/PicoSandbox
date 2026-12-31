@@ -87,6 +87,12 @@ uv pip install -q --python "$T/manim/bin/python" --compile-bytecode manim
 ln -s ../manim/bin/manim "$T/bin/manim"
 rm -rf /tmp/uv-cache
 
+step "Fil"
+# SandboxHost stages the same installer used for the standalone Fil disk.
+# PICO_INSTALL_FIL
+sh /tmp/install-fil.sh
+test -x "$T/bin/fil" || { echo "Build this disk with sandbox-spike build-tools" >&2; exit 1; }
+
 step "environment"
 path="/root/.local/bin:/root/.cargo/bin:/root/go/bin:$T/bin:$T/go/bin:$T/rust/bin:$T/java/bin:$texbin"
 path="$path:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"

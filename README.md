@@ -16,6 +16,16 @@ If your current version has no **Check for Updates…** command, install the fir
 
 Open Pico Sandbox on the same Mac as Pico. Its menu-bar status shows **Serving Pico** when it is ready. In Pico, choose **Add Connector**, select **Pico Sandbox**, and save the connection. Pico reads the address and access token from the shared app group. If the service is unavailable, check Pico Sandbox’s menu-bar status.
 
+## Use Fil in Pico Sandbox
+
+Each Pico account has its own [Fil](https://github.com/MengTo/fil) canvases. Connect **Pico Sandbox** and leave `fil` and `fil_open` set to **Ask First**. Ask Pico to “Make a Fil canvas called Launch notes and add a document with the first draft.” Approve the edits in chat. You can do this without a Fil API key, a separate Fil installation or a running browser.
+
+The full tools disk includes Fil. On a fresh installation, the first approved request downloads and builds Fil in a temporary Linux guest using your allowed internet hosts. It may restart your account’s sandbox, so finish long-running commands first. After installation, canvas editing works offline. If you already have an older tools disk, [rebuild it with Fil](docs/fil-packaging.md) and restart Pico Sandbox. Automatic installation leaves existing tools disks alone.
+
+To see and edit your workspace on the Mac running Pico Sandbox, choose **Open Fil…** from its menu bar. Select **Copy Request**, paste it into your own Pico chat and approve the call within two minutes. The one-time code pairs your account with that window. Anyone at that Mac can see and edit your entire Fil workspace until you close the window. The command-line server supports edits only.
+
+Pico can write its own drafts into Fil. The sandbox connector omits paid generation and provider setup. Keep provider keys out of the workspace because commands and file tools in your account can access the saved data. The separate **Fil** connector still connects to an existing installation on the Mac and uses its own agent key.
+
 ## Publish a stable update
 
 1. Set a numeric marketing version and increment the integer build number, including when rebuilding a release. Archive the Release configuration in Xcode, distribute through **Direct Distribution**, and export the notarized app. Use the original bundle identifier and team TPKP4XK352.
@@ -32,4 +42,6 @@ Open Pico Sandbox on the same Mac as Pico. Its menu-bar status shows **Serving P
 
 ## License
 
-MIT. See `LICENSE`.
+Pico Sandbox uses the MIT license. See `LICENSE`.
+
+The optional download of [Fil by Meng To](https://github.com/MengTo/fil) includes the upstream source, AGPL-3.0 license and third-party notices. See [Fil packaging](docs/fil-packaging.md) for the pinned revision and file locations.

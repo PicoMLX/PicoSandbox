@@ -20,6 +20,14 @@ struct PicoSandboxApp: App {
         }
         .menuBarExtraStyle(.menu)
 
+        Window("Fil in Pico Sandbox", id: FilWindow.id) {
+            FilWindow(pairing: delegate.controller.filPairing)
+        }
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+        .defaultSize(width: 1100, height: 760)
+        .commandsRemoved()
+
         Settings {
             NetworkSettingsView(updates: delegate.updates)
         }
@@ -38,6 +46,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // WebKit can close a socket while the VM is still relaying a response.
+        // Let the write fail with EPIPE instead of terminating every sandbox.
+        signal(SIGPIPE, SIG_IGN)
         // SIGTERM would skip applicationWillTerminate and leave the published status at
         // "running"; quit through AppKit instead, as PicoXcodeBridge does.
         signal(SIGTERM, SIG_IGN)
@@ -73,6 +84,7 @@ struct SandboxMenu: View {
     let controller: SandboxController
     let updates: SandboxUpdates?
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Text(controller.statusDescription)
@@ -81,6 +93,11 @@ struct SandboxMenu: View {
             Text(message)
         }
         Divider()
+        Button("Open Fil…") {
+            NSApp.activate()
+            openWindow(id: FilWindow.id)
+        }
+        .disabled(controller.port == nil)
         Button("Settings…") {
             // A menu-bar app has to come to the front for its Settings window to show.
             NSApp.activate()
@@ -107,7 +124,14 @@ struct SandboxMenu: View {
 @MainActor
 @Observable
 final class SandboxController {
-    let activity = SandboxToolActivity()
+    let activity: SandboxToolActivity
+    let filPairing: FilPairing
+
+    init() {
+        let activity = SandboxToolActivity()
+        self.activity = activity
+        filPairing = FilPairing(activity: activity)
+    }
     /// The app group Pico Server, Pico Studio and PicoXcodeBridge share.
     static let appGroups = ["group.com.starlingprotocol.pico"]
     static let port = 7438
@@ -150,7 +174,7 @@ final class SandboxController {
             do {
                 try await SandboxService.serve(
                     port: Self.port, idleSeconds: 60, maxRunning: 2, networkPolicy: { NetworkSettings.load() },
-                    activity: activity
+                    activity: activity, filPairing: filPairing
                 ) { port, token in
                     await MainActor.run { self.didStart(port: port, token: token) }
                 }
@@ -162,6 +186,7 @@ final class SandboxController {
     }
 
     func stop() async {
+        filPairing.close()
         serverTask?.cancel()
         await serverTask?.value
         publish(status: "stopped")
@@ -175,6 +200,7 @@ final class SandboxController {
     }
 
     private func didFail(_ error: any Error) {
+        filPairing.close()
         lastError = "\(error)"
         publish(status: "failed")
         port = nil
@@ -337,7 +363,7 @@ final class SandboxUpdates: NSObject, SPUUpdaterDelegate, @MainActor SPUStandard
         if activity.prepareForUpdate() { return true }
         let alert = NSAlert()
         alert.messageText = String(localized: "Restart Pico Sandbox while work is running?")
-        alert.informativeText = String(localized: "Restarting now can interrupt a command or checkpoint. Choose Install Later to let the work finish.")
+        alert.informativeText = String(localized: "Restarting now closes Fil and can interrupt a command or checkpoint. Choose Install Later to finish your work.")
         alert.addButton(withTitle: String(localized: "Install Later"))
         alert.addButton(withTitle: String(localized: "Restart Now"))
         NSApp.activate()

@@ -162,11 +162,21 @@ struct SandboxHost {
     /// the variables sandboxes need to `toolsEnvironmentPath`. The build fails without it, or
     /// with a line that isn't a variable, since it's read back as a file rather than taken from
     /// the script's output, which keeps only its first megabyte.
-    func buildToolsDisk(script: URL, capacity: UInt64, timeoutSeconds: Int64) async throws -> (disk: URL, result: ExecResult, seconds: Double) {
+    func buildToolsDisk(
+        script: URL, capacity: UInt64, timeoutSeconds: Int64, firstUse: Bool = false
+    ) async throws -> (disk: URL, result: ExecResult, seconds: Double) {
+        try requireFreeSpace()
         let clock = ContinuousClock()
         let start = clock.now
         let (_, _, base) = try await prepare()
         try FileManager.default.createDirectory(at: toolsDirectory, withIntermediateDirectories: true)
+        // The CLI and app use the same builder files. Never replace an administrator's
+        // disk as part of the initial Fil install, even if another build just finished.
+        let lock = try AccountDisk(directory: toolsDirectory).tryLock()
+        defer { try? lock.close() }
+        guard !firstUse || !FileManager.default.fileExists(atPath: toolsDisk.path) else {
+            throw SpikeError("A tools disk is already installed. Try Fil again.")
+        }
         let builderRoot = toolsDirectory.appending(path: ".builder.ext4")
         let building = toolsDirectory.appending(path: ".opt-tools.building.ext4")
         try? FileManager.default.removeItem(at: builderRoot)
@@ -182,7 +192,7 @@ struct SandboxHost {
                 name: "opt-tools", rootDisk: builderRoot,
                 mounts: [.block(format: "ext4", source: building.path, destination: "/opt/tools", options: [])],
                 script: script, timeoutSeconds: timeoutSeconds, log: toolsDirectory.appending(path: "opt-tools.log"),
-                readBack: Self.toolsEnvironmentPath)
+                readBack: Self.toolsEnvironmentPath, respectNetworkPolicy: firstUse)
             guard let text = build.readBack else {
                 throw SpikeError("The script didn't write \(Self.toolsEnvironmentPath), so sandboxes couldn't find the tools.")
             }
@@ -213,17 +223,17 @@ struct SandboxHost {
         }
     }
 
-    /// Boots `rootDisk` with `mounts` and the network open to any public host (the script is
-    /// the admin's own), runs `script` as root, reads `readBack` if given (nil when it's
-    /// missing), and shuts the VM down cleanly. Throws, after writing the output to `log`,
-    /// when the script fails.
+    /// Run an admin-supplied build with public internet access, or an automatic
+    /// first-use build under the normal network policy. Save the log on failure.
     private func runBuildScript(
         name: String, rootDisk: URL, mounts: [Containerization.Mount], script: URL, timeoutSeconds: Int64, log logFile: URL,
-        readBack: String? = nil
+        readBack: String? = nil, respectNetworkPolicy: Bool = false
     ) async throws -> (result: ExecResult, readBack: String?) {
         var (manager, image, _) = try await prepare()
         let account = try Account("build-\(name)")
-        let proxy = try await EgressProxy.start(account: account.name, policy: { NetworkPolicy(mode: .anyPublicHost, allowedHosts: []) })
+        let proxy = try await EgressProxy.start(account: account.name, policy: {
+            respectNetworkPolicy ? self.networkPolicy() : NetworkPolicy(mode: .anyPublicHost, allowedHosts: [])
+        })
         defer { proxy.stop() }
         let container = try await makeContainer(
             account: account, disk: rootDisk, manager: &manager, image: image, proxy: proxy, mounts: mounts)
@@ -233,6 +243,9 @@ struct SandboxHost {
             try await container.create()
             try await container.start()
             try await EgressProxy.startGuestForwarder(in: container)
+            if name == "opt-tools", try String(contentsOf: script, encoding: .utf8).contains("# PICO_INSTALL_FIL") {
+                try await container.copyIn(from: FilService.resource("install-fil.sh"), to: URL(filePath: "/tmp/install-fil.sh"))
+            }
             try await container.copyIn(from: script, to: URL(filePath: "/tmp/build.sh"))
             result = try await Self.exec(
                 ["/bin/sh", "/tmp/build.sh"], environment: EgressProxy.guestEnvironment,
@@ -349,7 +362,7 @@ struct SandboxHost {
     /// tools disk, read-only at /opt/tools, when it has been built.
     func makeContainer(
         account: Account, disk: URL, manager: inout ContainerManager, image: Containerization.Image,
-        proxy: EgressProxy? = nil, mounts: [Containerization.Mount]? = nil
+        proxy: EgressProxy? = nil, mounts: [Containerization.Mount]? = nil, filSocket: FilSocket? = nil
     ) async throws -> LinuxContainer {
         let extraMounts = mounts ?? (FileManager.default.fileExists(atPath: toolsDisk.path)
             ? [.block(format: "ext4", source: toolsDisk.path, destination: "/opt/tools", options: ["ro"])] : [])
@@ -379,6 +392,7 @@ struct SandboxHost {
                     destination: URL(filePath: EgressProxy.guestSocketPath),
                     direction: .into)]
             }
+            if let filSocket { config.sockets.append(filSocket.configuration) }
         }
     }
 

@@ -14,18 +14,24 @@ discovery.json that `sandbox-spike serve` writes, then checks:
 - commands see the tools disk, when one is built;
 - first commands from three new accounts at once never run more than the app's two VMs.
 
-Usage: python3 -I scripts/mcp-smoke.py [path/to/discovery.json]
+Usage: python3 -I scripts/mcp-smoke.py [path/to/discovery.json] [--fil-only]
+Use --fil-only on an isolated service to check private Fil edits and persistence.
 """
 import base64
 import hashlib
 import json
 import os
 import plistlib
+import re
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+
+fil_only = "--fil-only" in sys.argv
+if fil_only:
+    sys.argv.remove("--fil-only")
 
 if len(sys.argv) > 1:
     discovery = json.load(open(sys.argv[1]))
@@ -48,7 +54,7 @@ def post(message, session=None, token=discovery["token"]):
         headers["Mcp-Session-Id"] = session
     request = urllib.request.Request(url, data=json.dumps(message).encode(), headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:
+        with urllib.request.urlopen(request, timeout=1000 if fil_only else 120) as response:
             body = response.read().decode()
             session_id = response.headers.get("Mcp-Session-Id")
             status = response.status
@@ -77,9 +83,10 @@ post({"jsonrpc": "2.0", "method": "notifications/initialized"}, session)
 
 _, _, body = post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, session)
 names = [tool["name"] for tool in body["result"]["tools"]]
-check("tools/list has the thirteen tools", names == ["run", "write_file", "read_file", "edit_file", "grep", "find",
+check("tools/list has the expected tools", names == ["run", "write_file", "read_file", "edit_file", "grep", "find",
                                                       "list_files", "share_file", "list_checkpoints", "create_checkpoint",
-                                                      "delete_checkpoint", "restore_checkpoint", "reset_sandbox"], names)
+                                                      "delete_checkpoint", "restore_checkpoint", "reset_sandbox", "fil"]
+      + (["fil_open"] if len(sys.argv) == 1 else []), names)
 
 next_id = 10
 
@@ -96,6 +103,49 @@ def call(tool, arguments, user):
 
 body = call("run", {"command": "echo hi"}, None)
 check("a call without an account is rejected", "error" in body and "pico.ai/user" in body["error"]["message"], body)
+
+if fil_only:
+    alice, bob = "fil-smoke-alice", "fil-smoke-bob"
+    title = f"Sandbox {time.time_ns()}"
+
+    def fil(args, user=alice):
+        response = call("fil", args, user)
+        result = response.get("result", {})
+        if "error" in response or result.get("isError"):
+            sys.exit(f"Fil smoke call failed: {response}")
+        return result["content"][0]["text"]
+
+    check("Fil rejects calls without an account", "error" in call("fil", {}, None))
+    denied = call("fil", {"action": "call", "name": "generate"}, alice)
+    check("Fil rejects generation", "error" in denied or denied["result"]["isError"])
+    check("Alice can use the sandbox before Fil", not call("write_file", {
+        "path": "/root/before-fil.txt", "content": title}, alice)["result"]["isError"])
+    tools = json.loads(fil({"action": "list", "limit": 16}))["tools"]
+    allowed = {t["name"] for t in tools}
+    check("Fil lists free tools", {"create_canvas", "add_document"} <= allowed and
+          not {"generate", "add_node"} & allowed)
+    before = call("read_file", {"path": "/root/before-fil.txt"}, alice)
+    check("Existing files survived installation", title in before["result"]["content"][0]["text"])
+    schema = json.loads(fil({"action": "describe", "name": "add_prompt"}))["inputSchema"]
+    check("Fil describes prompt input", "text" in schema["properties"])
+    canvas = fil({"action": "call", "name": "create_canvas", "arguments": {"name": title}})
+    match = re.search(r"Canvas id: ([a-f0-9-]{36})", canvas, re.I)
+    if not match:
+        sys.exit(f"No canvas ID in {canvas}")
+    fields = {"canvas_id": match[1]}
+    fil({"action": "call", "name": "add_prompt", "arguments": {**fields, "text": title + " prompt"}})
+    fil({"action": "call", "name": "add_document", "arguments": {
+        **fields, "name": title + " document", "text": "Local draft"}})
+    read = {"action": "call", "name": "get_canvas", "arguments": fields}
+    check("Alice can read her prompt", title + " prompt" in fil(read))
+    check("Alice can read her document", title + " document" in fil(read))
+    check("Bob cannot see Alice's canvas", title not in fil({"action": "call", "name": "list_canvases"}, bob))
+    denied = call("fil", read, bob)
+    check("Bob cannot read Alice's canvas by ID", "error" in denied or denied["result"]["isError"])
+    checkpoint = call("create_checkpoint", {"label": "fil-smoke"}, alice)
+    check("Alice can stop Fil and checkpoint", not checkpoint["result"]["isError"])
+    check("Alice's edit survived a reboot", title + " prompt" in fil(read))
+    sys.exit(failures)
 
 body = call("write_file", {"path": "/root/secret.txt", "content": "alice-only\n"}, "smoke-alice")
 check("alice writes a file", body.get("result", {}).get("isError") is False, body)
