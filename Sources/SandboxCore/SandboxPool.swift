@@ -32,12 +32,17 @@ actor SandboxPool {
         let container: LinuxContainer
         let lock: FileHandle
         let proxy: EgressProxy?
+        let filSocket: FilSocket?
+        var fil: FilService?
+        var viewer: (id: UUID, pairing: FilPairing)?
         /// Read at boot from the tools disk this VM mounted, and kept for its lifetime.
         let environment: [String]
         var lastUsed: ContinuousClock.Instant
     }
 
     private var running: [String: Running] = [:]
+    private var installingFil: Task<Void, Error>?
+    private var closing = false
     /// Accounts whose VM is booting. A boot suspends before its VM is in `running`, so these
     /// count toward `maxRunning`; otherwise first commands from several accounts at once
     /// would all pass the check and boot.
@@ -74,6 +79,116 @@ actor SandboxPool {
     }
 
     // MARK: Operations
+
+    /// The standard tools image already includes Fil. A fresh Ubuntu-only install
+    /// can build just Fil in a disposable guest, once, through the normal allowlist.
+    /// Never run the installer in a user's VM or replace a pre-existing tools disk.
+    private func ensureFilDisk() async throws {
+        guard !closing else { throw CancellationError() }
+        if let installingFil { return try await installingFil.value }
+        if FileManager.default.fileExists(atPath: host.toolsDisk.path) { return }
+        guard host.network, host.networkPolicy().mode != .off else {
+            throw SpikeError("Fil needs a tools disk. Install one offline or enable internet access for the initial download.")
+        }
+        let install = Task { [host] in
+            // The builder is a real VM. Concurrent first calls share this slot and
+            // no caller holds an account lock while the builder needs to evict one.
+            let name = "build-opt-tools"
+            try await self.reserveSlot(for: name)
+            defer { self.starting.remove(name) }
+            try Task.checkCancellation()
+            var builder = host
+            builder.baseName = nil
+            builder.memoryMiB = max(4096, host.memoryMiB)
+            do {
+                _ = try await builder.buildToolsDisk(
+                    script: FilService.resource("install-fil.sh"), capacity: 6 << 30,
+                    timeoutSeconds: 900, firstUse: true)
+            } catch {
+                log("Fil install failed: \(error)")
+                throw SpikeError("Fil installation failed. Check Pico Sandbox’s allowed hosts and the tools build log on the server Mac.")
+            }
+        }
+        installingFil = install
+        defer { installingFil = nil }
+        try await install.value
+    }
+
+    /// Call only inside withAccount. A new browser port is a new Fil origin.
+    /// Shut the old process down before reopening the same database.
+    private func fil(for account: Account, pairing: (UUID, FilPairing)? = nil) async throws -> FilService {
+        if let current = running[account.name]?.fil, pairing == nil { return current }
+        try Task.checkCancellation()
+        if let entry = running[account.name], entry.filSocket == nil {
+            // First use after this VM booted without a tools disk.
+            await shutDown(account.name)
+        }
+        let entry = try await sandbox(for: account)
+        guard let socket = entry.filSocket else { throw SpikeError("The Fil tools disk isn’t mounted.") }
+        guard entry.viewer == nil else { throw SpikeError("Fil is already open for this account.") }
+        if let old = entry.fil {
+            running[account.name]?.fil = nil
+            await old.stop()
+        }
+        let relay = pairing == nil ? nil : try await FilRelay.start(socketPath: socket.url.path)
+        let service = try await FilService.start(in: entry.container, socket: socket, port: relay?.port ?? 4747)
+        guard running[account.name]?.filSocket === socket else {
+            await service.stop()
+            throw SpikeError("The sandbox stopped while opening Fil.")
+        }
+        running[account.name]?.fil = service
+        if let (id, window) = pairing, let relay {
+            running[account.name]?.viewer = (id, window)
+            let session = FilSession(id: id, port: relay.port, token: relay.token)
+            let accepted = await window.present(session) { [weak self] in
+                relay.stop()
+                Task { await self?.releaseViewer(account.name, id: id) }
+            }
+            guard accepted else {
+                releaseViewer(account.name, id: id)
+                throw SpikeError("The Fil window closed before pairing finished.")
+            }
+        }
+        return service
+    }
+
+    private func releaseViewer(_ name: String, id: UUID) {
+        guard running[name]?.viewer?.id == id else { return }
+        running[name]?.viewer = nil
+        running[name]?.lastUsed = .now
+        restartIdleTimer(name)
+    }
+
+    func filRequest(_ account: Account, body: Data) async throws -> Data {
+        try await ensureFilDisk()
+        return try await withAccount(account) {
+            let service = try await self.fil(for: account)
+            do {
+                return try await service.client.send(body)
+            } catch {
+                // A dead guest process must not poison later calls. Never retry the edit.
+                if self.running[account.name]?.viewer == nil, self.running[account.name]?.fil?.process === service.process {
+                    self.running[account.name]?.fil = nil
+                    await service.stop()
+                }
+                throw error
+            }
+        }
+    }
+
+    func openFil(_ account: Account, window: FilPairing, code: String) async throws {
+        let id = try await window.claim(code)
+        do {
+            try await ensureFilDisk()
+            try await withAccount(account) {
+                guard await window.isWaiting(for: id) else { throw CancellationError() }
+                _ = try await self.fil(for: account, pairing: (id, window))
+            }
+        } catch {
+            await window.end(id, message: "Couldn’t open Fil. Check the Pico Sandbox tools disk and internet settings.")
+            throw error
+        }
+    }
 
     func run(_ account: Account, arguments: [String], workingDirectory: String, timeoutSeconds: Int64) async throws -> ExecResult {
         try await withAccount(account) {
@@ -211,6 +326,9 @@ actor SandboxPool {
 
     /// Stops every running VM, and waits for shutdowns that other callers started.
     func shutDownAll() async {
+        closing = true
+        installingFil?.cancel()
+        _ = await installingFil?.result
         spaceWatch?.cancel()
         spaceWatch = nil
         for timer in idleTimers.values { timer.cancel() }
@@ -222,7 +340,7 @@ actor SandboxPool {
     /// Restarts `name`'s idle timer, after each operation on a running sandbox.
     private func restartIdleTimer(_ name: String) {
         idleTimers[name]?.cancel()
-        guard running[name] != nil else {
+        guard let entry = running[name], entry.viewer == nil else {
             idleTimers[name] = nil
             return
         }
@@ -234,7 +352,7 @@ actor SandboxPool {
 
     private func stopIfIdle(_ name: String) async {
         // A sandbox in use now gets a new timer when its operation ends.
-        guard let entry = running[name], ContinuousClock.now - entry.lastUsed >= idleTimeout,
+        guard let entry = running[name], entry.viewer == nil, ContinuousClock.now - entry.lastUsed >= idleTimeout,
               queue.tryAcquire(name) else { return }
         await shutDown(name)
         queue.release(name)
@@ -264,6 +382,7 @@ actor SandboxPool {
 
     /// The account's running VM, booted if needed.
     private func sandbox(for account: Account) async throws -> Running {
+        guard !closing else { throw CancellationError() }
         if var entry = running[account.name] {
             entry.lastUsed = .now
             running[account.name] = entry
@@ -288,14 +407,15 @@ actor SandboxPool {
             if host.network { proxy = try await EgressProxy.start(account: account.name, policy: host.networkPolicy) }
             // Without networking, create doesn't change the manager, so a copy is fine.
             var manager = self.manager
+            let filSocket = FileManager.default.fileExists(atPath: host.toolsDisk.path) ? try FilSocket() : nil
             let booting = try await host.makeContainer(
-                account: account, disk: disk.disk, manager: &manager, image: image, proxy: proxy)
+                account: account, disk: disk.disk, manager: &manager, image: image, proxy: proxy, filSocket: filSocket)
             try await booting.create()
             created = booting
             try await booting.start()
             if proxy != nil { try await EgressProxy.startGuestForwarder(in: booting) }
             let entry = Running(
-                container: booting, lock: lock, proxy: proxy,
+                container: booting, lock: lock, proxy: proxy, filSocket: filSocket,
                 environment: await host.commandEnvironment(in: booting), lastUsed: .now)
             running[account.name] = entry
             watchFreeSpace()
@@ -332,7 +452,7 @@ actor SandboxPool {
     private func reserveSlot(for name: String) async throws {
         while running.count + starting.count + stopping.count + stuck.count >= maxRunning {
             // The least recently used idle one; `tryAcquire` takes it, so no call starts on it.
-            let byAge = running.sorted { $0.value.lastUsed < $1.value.lastUsed }.map(\.key)
+            let byAge = running.filter { $0.value.viewer == nil }.sorted { $0.value.lastUsed < $1.value.lastUsed }.map(\.key)
             if let victimName = byAge.first(where: { queue.tryAcquire($0) }) {
                 await shutDown(victimName)
                 queue.release(victimName)
@@ -366,6 +486,10 @@ actor SandboxPool {
         let stop = Task {
             // The network goes either way: a VM that didn't stop must not reach out.
             defer { entry.proxy?.stop() }
+            if let viewer = entry.viewer {
+                await viewer.pairing.end(viewer.id, message: "The sandbox stopped. Pair again to reopen your workspace.")
+            }
+            await entry.fil?.stop()
             do {
                 try await self.stopVM(entry.container)
                 try? entry.lock.close()

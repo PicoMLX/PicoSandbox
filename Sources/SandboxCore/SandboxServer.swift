@@ -68,17 +68,20 @@ public enum SandboxService {
         root: URL = defaultRoot, port: Int, idleSeconds: Int, maxRunning: Int,
         networkPolicy: @escaping @Sendable () -> NetworkPolicy = { .default },
         activity: SandboxToolActivity = SandboxToolActivity(),
+        filPairing: FilPairing? = nil,
         onListening: @escaping @Sendable (_ port: Int, _ token: String) async -> Void
     ) async throws {
         let host = SandboxHost(
             root: root, baseImage: SandboxHost.defaultBaseImage, debugKernel: false, cpus: 2, memoryMiB: 1024,
             network: true, networkPolicy: networkPolicy)
-        try await serve(host: host, port: port, idleSeconds: idleSeconds, maxRunning: maxRunning, activity: activity, onListening: onListening)
+        try await serve(host: host, port: port, idleSeconds: idleSeconds, maxRunning: maxRunning,
+                        activity: activity, filPairing: filPairing, onListening: onListening)
     }
 
     static func serve(
         host: SandboxHost, port: Int, idleSeconds: Int, maxRunning: Int,
         activity: SandboxToolActivity = SandboxToolActivity(),
+        filPairing: FilPairing? = nil,
         onListening: @escaping @Sendable (_ port: Int, _ token: String) async -> Void
     ) async throws {
         // The Host check compares against this port, so it has to be the one the server gets.
@@ -87,7 +90,9 @@ public enum SandboxService {
         }
         let token = newToken()
         let pool = try await SandboxPool(host: host, idleTimeout: .seconds(idleSeconds), maxRunning: maxRunning)
-        let server = SandboxServer(port: port, token: token) { await SandboxTools.makeServer(pool: pool, activity: activity) }
+        let server = SandboxServer(port: port, token: token) {
+            await SandboxTools.makeServer(pool: pool, activity: activity, filPairing: filPairing)
+        }
         let served: Result<Void, Error>
         do {
             try await server.run { port in

@@ -28,6 +28,7 @@
       "path": "App",
       "children": [
         { "path": "PicoSandboxApp.swift", "target-membership": [ "Pico Sandbox/compile-sources" ] },
+        { "path": "FilWindow.swift", "target-membership": [ "Pico Sandbox/compile-sources" ] },
         { "path": "Info.plist" },
         { "path": "PicoSandbox.entitlements" },
         { "path": "AppIcon.icon", "target-membership": [ "Pico Sandbox/resources" ] },
